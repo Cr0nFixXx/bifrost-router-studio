@@ -1827,3 +1827,59 @@ und GitHub-Releases geprüft).
 - Unknown `/api` → JSON-404 (2.5.0): macht den Prefix-Retry robuster, kein Handling nötig.
 - MCP-Admin-Statuscodes, `/mcp/<slug>`: Studio verwaltet keine MCP-Clients.
 - Keine 4xx-Validierung, kein neuer Simulationsmodus — die Simulation bleibt ein Mock.
+
+---
+
+## 2026-12-01 — Bifrost 2.5.1 / 2.6.0 / 2.7.0 geprüft (Doku-Runde, kein Build-Bump) ✅
+
+**Kontext:** Studio stand auf Bifrost 2.5.0, das Gateway-Release ist 2.7.0 (2026-11-27). Die
+Changelogs 2.5.1, 2.6.0 und 2.7.0 sowie die Routing-Rules-Doku und der Gateway-Code beider
+Versionen wurden gegen das Studio geprüft. Ergebnis: **keine Code-Anpassung nötig**, das
+Rule-Schema ist unverändert. Reine Doku-Runde, deshalb kein Build-Bump.
+
+### Verifikation am Code, nicht an der Prosa
+- `framework/configstore/tables/routingrules.go` bei Tag `transports/v2.5.0` vs `transports/v2.7.0`
+  (und gegen `main`): **byte-identisch**. Kein neues Feld, kein geändertes JSON-Tag.
+  `query` lebt weiter (`ParsedQuery json:"query,omitempty"`), `ttft_timeout_ms` ebenfalls.
+- `plugins/routing/rules/engine.go` 2.5.0 vs 2.7.0: der einzige inhaltliche Diff ist ein
+  Refactoring — `selectWeightedTarget` ruft jetzt ein generisches `pickWeighted[T]` auf (die
+  Model-Router brauchen dieselbe Gewichtung). Die Semantik ist unverändert: negative Gewichte
+  werden weiterhin verworfen, alle Gewichte 0 ergibt weiterhin Gleichverteilung, und weight,
+  targets, fallbacks, priority, scope, CEL und chain_rule sind nicht angefasst.
+- `transports/bifrost-http/handlers/routing.go`: 2.7.0 ergänzt nur
+  `registerModelRouterRoutes` und `registerComplexitySuggestionRoutes`. Die bestehenden Pfade
+  `/api/routing/rules[/{id}]` und `/api/governance/routing-rules[/{id}]` sind unverändert, der
+  Legacy-Fallback lebt also weiter.
+- `/api/models`: Default-`limit` ist in 2.7.0 weiterhin 5 (`providers270.go:996`) — das
+  vorhandene Paging-Handling bleibt korrekt. Row-Shapes von `/api/models` und `/api/providers`
+  unverändert.
+- Neue Provider in 2.6.0 (soniox, baseten, kimchi, machgen): irrelevant, das Studio liest die
+  Provider-Liste dynamisch aus `/api/providers`.
+
+### Einordnung der Release-Inhalte
+- **2.5.1** — nur Bugfixes (Streaming-Panic-Recovery, Gemini-Nulls, leere `messages` → 400).
+- **2.6.0** — Model Routers (neu, eigenes Schema, läuft *nach* den Routing Rules), Complexity
+  Router als deprecated markiert (Ablösung erst in v3.0.0, mit Migration), `/gateway` als
+  reserviertes Pfad-Prefix, deterministische Config-Hashes (Gateway-intern).
+- **2.7.0** — `service_tier`, MCP-Auth, Relay-Jobs, Gemini Interactions, OTel-Labels
+  (`routing_rule_id`, `complexity_tier`). Alles außerhalb des Studio-Scopes.
+
+### Doku nachgezogen
+- `CLAUDE.md`, CEL-Abschnitt: `complexity_tier` ist deprecated, bleibt aber gültig bis v3.0.0;
+  Routers sind ein separates Feature und werden hier nicht modelliert.
+- `CLAUDE.md`, Bridge-Gotchas: `gateway` ist seit 2.6.0 ein reserviertes erstes Pfad-Segment
+  (`server.base_path` wird sonst beim Startup abgelehnt).
+- `TODO.md`, Known limitations: Deprecation von `complexity_tier` inkl. v3.0.0-Prüfauftrag;
+  Model Routers als bewusstes Nicht-Ziel.
+- `.env.example`: Hinweis auf das reservierte `gateway`-Präfix.
+
+### Bewusst nicht geändert
+- **Kein `user`-Scope im Studio.** Das Gateway akzeptiert ihn (`validRoutingScopes` in 2.5.0 und
+  2.7.0), die Studio-Union `RuleScope` kennt ihn nicht. Kein Upgrade-Thema, sondern eine
+  Feature-Lücke — braucht Typ, `SCOPE_META`, Inspector-Dropdown und Validierung.
+- **Keine Model-Router-Typen.** Eigenes Gateway-Feature, kein `governance.routing_rules[]`.
+- **Kein Build-Bump, keine Code-Änderung** — deshalb steht hier keine Build-Nummer.
+
+### Verifikation
+- `npx tsc --noEmit`: keine Fehler (kein Code geändert).
+- `npx vitest run`: unverändert grün.

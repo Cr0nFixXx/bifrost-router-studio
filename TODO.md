@@ -62,6 +62,13 @@
 - **Fallbacks lösen seit 2.5.0 auch bei 4xx des Primärtargets aus** — vorher galt die Kette
   praktisch als Fehler-Fallback. Die Simulation zeigt das nicht (nur „upstream error (4xx/5xx)"
   als Mock-Note); die Regel-Gestalt ändert sich nicht, es gibt nichts zu validieren.
+- **`complexity_tier` ist seit 2.6.0 deprecated, aber weiterhin gültig** — die Routing-Doku
+  verweist auf Routers als Ersatz in Bifrost v3.0.0, das bestehende Regeln migriert. Bis dahin
+  wertet das Gateway das Feld unverändert aus; Feld und Node-Pfad bleiben. Beim v3.0.0-Upgrade
+  erneut prüfen, dann zusammen mit der dortigen Migration anpassen.
+- **Model Routers werden nicht modelliert** — bewusst. Sie sind ein eigenes Gateway-Feature
+  (`/api/routing/model-routers`, eigenes Schema, eigene Tabelle) und laufen *nach* den Routing
+  Rules; das Studio bleibt ein Editor für `governance.routing_rules[]`.
 - **Simulation ist ein Mock** — CEL läuft gegen einen festen synthetischen Request-Kontext mit
   randomisierten Ergebnissen. Sie zeigt den Pfad, keine Live-Kapazität.
 - **Header-Lookup in der Simulation ist case-insensitiv** — `headers["X-Tier"]` findet `x-tier`.

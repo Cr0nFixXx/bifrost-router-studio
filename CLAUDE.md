@@ -81,6 +81,12 @@ Supported variables match Bifrost: `model`, `provider`, `request_type`, `headers
 Operators: `== != > < >= <= in startsWith endsWith contains matches`, combined with `&& || !`.
 **`CEL_FIELDS` is the authority for this list** — if this text disagrees with the code, the code wins.
 
+`complexity_tier` is deprecated but not gone: since Bifrost 2.6.0 the docs mark the Complexity
+Router as replaced by Routers in v3.0.0, which will migrate existing rules. Until that release
+ships, rules reading `complexity_tier` keep evaluating — do not remove the field or the node
+path on the strength of the deprecation alone. Routers are a separate gateway feature
+(`/api/routing/model-routers`, runs *after* routing rules) and are not modelled here.
+
 Two things the parser cannot represent, and callers must not assume otherwise:
 - `!(a && b)` is **flattened** with a warning. `negate` only ever applies to a single condition.
 - A field the union does not model (`virtual_key_id`) is **not** guessed: the parser keeps
@@ -227,6 +233,10 @@ Each of these was hit for real; several cost silent data loss or a silent 403. F
   belongs to. `mapGatewayModels` reads the explicit `provider` field, else the id's first segment.
 - **The bridge must forward the query string.** It used to pass only `url.pathname`, which made
   every paged call answer with page one — an endlessly repeated first page rather than an error.
+- **`gateway` is a reserved first path segment** (since Bifrost 2.6.0): a `server.base_path` whose
+  first segment is `gateway` is refused at startup, because the gateway now owns `/gateway` for
+  Claude Code sign-in. A base path that worked on 2.5.0 can therefore fail the upgrade — the error
+  arrives at gateway start, not in the studio.
 
 **Bridge (`scripts/local-bridge.mjs`)**
 - The management token has two sources and **the request wins over the environment**

@@ -1,6 +1,130 @@
 # Changelog
 
-## 0.2.9 — Build 26100722
+## 0.2.9 — Build 26110901
+
+- **A `config.json` rule without an `id` no longer loses its identity on import.** Since
+  Bifrost 2.5.0 the field is optional — the gateway then matches a stored rule by name and
+  scope. Our canvas keys every rule by id, so an id-less rule used to reach the DB as
+  `undefined`. `parseConfigJSON` now mints a local UUID at the import boundary (both the
+  TopBar import and the Connect screen come through it); rules that do have an id keep it
+  verbatim. Covered by two tests.
+- **Round D is resolved: `ttft_timeout_ms` is a rule-level field.** The official routing
+  docs say so explicitly ("not a target field"); the 2.3.0 changelog reading was wrong.
+  `ApiRule` was already typed correctly, so the planned migration of the field onto
+  `ApiTarget` is dropped. The field stays read-only in the canvas and excluded from the
+  write diff.
+- **The simulation's primary-failure note now says `4xx/5xx`.** Bifrost 2.5.0 runs rule
+  fallbacks when the primary target returns a 4xx too; the mock used to label the failure
+  `upstream 503` only.
+- **`.env.example` mentions `server.base_path`.** Bifrost 2.5.0 can serve the API under a
+  prefix (`BIFROST_BASE_PATH`); when set, the prefix belongs in `BFRS_BIFROST_URL` and in a
+  hand-typed direct-mode URL. No code change — the bridge and the direct transport already
+  build paths from whatever base URL they are given.
+
+## 0.2.9 — Build 26101515
+
+- **The studio can now read back the expressions it writes.** `emitValue` escapes string
+  values through `JSON.stringify`, and the lexer stopped at the first matching quote
+  without unescaping — `model == "gpt\"4"` parsed to `gpt\`. The lexer now handles the
+  escape set `JSON.stringify` produces, reads `"""…"""` / `'''…'''`, and throws on an
+  unterminated string instead of returning a truncated value. Round-trips a quoted value
+  are proven by test.
+- **A rule whose CEL expression does not parse no longer renders a fake condition node.**
+  The parse error was ignored, and the placeholder (`model == ""`) reached the canvas as an
+  *editable* node — editing it then compiled the placeholder over the real condition. The
+  rule now appears without a condition tree and . its raw expression, which is honest
+  instead of wrong.
+- **The model catalog no longer shrinks silently on 2.3.0.** `GET /api/models` hides
+  deprecated models by default, and the gateway still routes to them. The dropdown lost
+  entries, and `providerWarnings` began flagging perfectly valid rules as "not in the model
+  catalog" — a false alarm indistinguishable from a real one. `include_deprecated=true` is
+  now sent.
+- **A 403 in direct mode now says what to do about it.** Since 2.3.0 a gateway with
+  dashboard auth off answers 403 to an origin missing from `client.allowed_origins` — a
+  blank `*` no longer counts. Instead of "403 Forbidden", the message names the setting and
+  says the bridge mode is unaffected.
+- **The priority collision is documented as 409** (it was 500 before 2.3.0). The mock, the
+  test double and the docs follow the changelog; the product code needs no change — it
+  catches every failure generically and the sync dodges the collision anyway.
+- **Not done: `ttft_timeout_ms` as an editable target field.** The 2.3.0 changelog puts it
+  on routing *targets* while our type carries it on the *rule*, and we have never written
+  the field, so nothing in the tree can settle it. It needs one read and one write against a
+  real 2.3.0 gateway first. Full write-up in `TODO.md`.
+
+## 0.2.9 — Build 26101020
+
+- **Opening a file no longer leaves the studio writing to a gateway you left.** "Open
+  another database" set the file handle but not `connectionSource`, and kept the old
+  gateway client alive. Every canvas edit then went through the auto-sync debounce to
+  that gateway. The mode is now one decision in `openFileSource()`; four connect paths
+  that each half-remembered it call it.
+- **A failed save is now a message instead of an uncaught error.** `store.error` had
+  exactly one reader — the connect screen. In the connected state a write failure was a
+  rethrow into a React event handler, and the import error used `alert()`. The TopBar
+  shows the store's error as a dismissible banner.
+- **The download refuses rules the gateway would reject.** The file mode wrote whatever
+  the canvas said; the 400 arrived on a real gateway with no rule name attached. Saving
+  still works — an editor may hold an unfinished rule — but downloading does not.
+- **A target weight of zero is an error on the canvas.** The weight-sum check passed it,
+  and `rejectionReason` never ran outside the API mode. Bifrost rejects it outright.
+- **The SQL browser no longer opens on an empty database.** Its file-mode check was
+  `disabled` on a button three levels above the panel; from anywhere else the panel
+  rendered an empty table that reads like an empty database. The store decides now.
+
+## 0.2.9 — Build 26101019
+
+- **A condition on a field the studio does not model no longer changes meaning on the
+  way to the gateway.** `celTokenToField` fell back to `model` for any field it did not
+  recognise, so `virtual_key_id == "vk_1"` compiled to `model == "vk_1"` — twice, once for
+  the expression and once for the `query` payload Bifrost's rule builder reads. The field
+  is now carried through as written and the parser says so. Flattened negations and
+  trailing tokens still withhold the payload rather than send a rule that means the
+  opposite of the text.
+
+## 0.2.9 — Build 26101019
+
+- **The rule wizard no longer builds CEL the gateway cannot read.** It assembled its
+  expressions by string interpolation instead of going through the same compiler the
+  editor uses, which emitted `budget_used == "42"` (the gateway wants a number),
+  `time_hour == "9"` (not a gateway variable at all) and `in "a, b"` (the gateway wants
+  `["a", "b"]`). A rule built in the wizard could fail where the identical rule built in
+  the editor worked. Every emitter of a condition string now goes through `cel.ts`.
+
+## 0.2.9 — Build 26100823
+
+- **The simulation no longer decides differently from the gateway.** Conditions using `in`,
+  `time.hour`, `request_size` or `params[...]` were silently always false. `in` was evaluated as
+  JavaScript's `in`, which tests array *indices*, so `complexity_tier in ["COMPLEX","REASONING"]`
+  could never match; `time.hour` and `request_size` were missing from the simulation context
+  entirely, and the evaluator swallowed the resulting error. The evaluator now walks the same
+  parse tree the editor does, and a condition it cannot decide reports a warning on the step instead
+  of returning a confident `false`. The playground gained inputs for `request_size` and `params`.
+- **One field table for CEL.** The editor, the wizard, the query translator and the evaluator each
+  carried their own list of condition fields — one of them was missing a field entirely. A new field
+  now breaks the type checker instead of silently going absent from four files.
+- **Editing a fallback no longer deletes it.** A provider that was neither configured nor in the
+  catalog — free text, a typo, or API mode before the gateway answered — could not survive an edit
+  to the model field: the entry collapsed to nothing while the dropdown still offered the very value
+  being typed. That rule now lives in `modelRefs` with tests.
+
+## 0.2.9 — Build 26100803
+
+- **One weight rule, one fallback rule, one query rule.** The same three decisions — when a weight
+  sum counts as broken, which key a pinned fallback carries, and when the dashboard's `query` JSON
+  is regenerated — were each made in four places that had drifted apart. A weight sum of `0.9995` was
+  a hard rejection at the gateway, a warning on the canvas, and silently rewritten by the AI path.
+  They now live in one module, and each of them has tests.
+
+## 0.2.9 — Build 26100802
+
+- **Exporting after an edit no longer writes the pre-edit rules.** The LiteLLM and OpenAI model-group
+  exports read a connect-time snapshot of the rules, so renaming a rule on the canvas and exporting
+  produced a file with the old name in it. Exports now read the canvas.
+- **Dragging a rule's priority no longer wrote back stale priorities.** Two reorder paths mapped over
+  that same snapshot, which meant the panel updated while the value the gateway received came from
+  whenever the studio had last connected. Both now reorder the canvas itself.
+
+### Earlier in 0.2.9 — Build 26100722
 
 - **The target and fallback dropdowns load your actual providers.** In gateway mode the studio ran
   off a hardcoded list of twelve vendor models, so `vercel`, `ocgoo`, `NaraRouter` and friends were

@@ -5,7 +5,7 @@
  * optional `routing_rules.query` builder state to populate the visual editor.
  */
 import type { CELCondition, CELGroup, CELComparison, CELField } from '@/types/bifrost';
-import { parseExpression } from '@/lib/cel';
+import { parseExpression, queryFieldName } from '@/lib/cel';
 
 export interface BifrostQueryRule {
   id: string;
@@ -44,23 +44,6 @@ const OPERATOR_MAP: Record<CELComparison, string> = {
   matches: 'matches',
 };
 
-const FIELD_MAP: Record<CELField, string> = {
-  model: 'model',
-  provider: 'provider',
-  request_type: 'request_type',
-  header: 'headers',
-  param: 'params',
-  team_name: 'team_name',
-  customer_id: 'customer_id',
-  virtual_key_name: 'virtual_key_name',
-  budget_used: 'budget_used',
-  tokens_used: 'tokens_used',
-  request: 'request',
-  request_size: 'request_size',
-  time_hour: 'time.hour',
-  complexity_tier: 'complexity_tier',
-};
-
 function queryValue(c: CELCondition): string {
   const value = String(c.value ?? '');
   if (c.field === 'header' || c.field === 'param') return `${c.headerName ?? ''}:${value}`;
@@ -70,7 +53,9 @@ function queryValue(c: CELCondition): string {
 export function conditionToBifrostQuery(c: CELCondition): QueryNode {
   const rule: BifrostQueryRule = {
     id: qid('cond'),
-    field: FIELD_MAP[c.field] ?? c.field,
+    // An unmodelled field keeps its own name in the payload — `queryFieldName` would
+    // answer `model` for it, and the gateway would get a rule that checks the model.
+    field: c.token ?? queryFieldName(c.field),
     operator: OPERATOR_MAP[c.op] ?? c.op,
     value: queryValue(c),
     valueSource: 'value',
@@ -87,12 +72,20 @@ export function groupToBifrostQuery(group: CELGroup): BifrostQueryGroup {
   };
 }
 
-/** Returns a query-builder object, or null if the CEL is unsupported by parser. */
+/**
+ * Returns a query-builder object, or null if the tree would not say what the text says.
+ *
+ * Not every parser warning is fatal. An unmodelled field keeps its own `token`, so the
+ * tree is still faithful and dropping the payload would only lose the gateway's rule
+ * builder. A *flattened negation* or *trailing tokens* is the opposite: the tree means
+ * something else than the text, and shipping it would be worse than shipping nothing.
+ */
 export function celToBifrostQueryObject(celExpression: string): BifrostQueryGroup | null {
   const src = (celExpression ?? '').trim();
   if (!src || src === 'true') return { id: qid('grp'), combinator: 'and', rules: [] };
   const parsed = parseExpression(src);
-  if (parsed.warnings.length > 0) return null;
+  if (parsed.error) return null;
+  if (parsed.warnings.some((w) => !w.startsWith('Unknown field'))) return null;
   return groupToBifrostQuery(parsed.group);
 }
 

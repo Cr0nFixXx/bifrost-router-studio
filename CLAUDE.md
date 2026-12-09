@@ -17,6 +17,20 @@ of the project and does not describe what the app does for users.
 | Ongoing state, gotchas, do-not-forget | [`HANDOFF.md`](./HANDOFF.md) |
 | Bifrost's own semantics | [routing-rules docs](https://docs.getbifrost.ai/providers/routing-rules) |
 
+## Agent skills
+
+### Issue tracker
+
+Issues liegen in den GitHub Issues dieses Repos (`gh` CLI). Siehe `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Die fünf kanonischen Rollen, Label-Text == Name. Siehe `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `CONTEXT.md` + `docs/adr/` im Repo-Root. Siehe `docs/agents/domain.md`.
+
 ## What this project is
 
 A **visual planner and editor for Bifrost AI Gateway routing rules**, browser-first. Mental model:
@@ -43,22 +57,66 @@ No request traffic is ever proxied, in either mode.
 
 ## CEL handling
 
-`src/lib/cel.ts` is the CEL authority:
+`src/lib/cel.ts` is the CEL authority — grammar, vocabulary **and** execution:
+- `CEL_FIELDS: Record<CELField, CELFieldSpec>` — **the** field table: label, CEL token, `numeric` flag.
+  Typed as a `Record` over the union on purpose: a new `CELField` member is a **compile error here**,
+  which is the point. The editor, the wizard and `bifrostQuery` read this table; none of them keeps
+  a copy. `queryFieldName` is the projection Bifrost's query payload needs (`header` → `headers`).
 - `compileGroup(group)` — visual condition tree → CEL string (supports `negate` for `!(...)`).
+- `compileCondition(field, op, value, headerName?)` — **the only way to build a condition string.**
+  Do not interpolate one: the wizard did, and emitted `budget_used == "42"`, `time_hour == "9"`
+  and `in "a, b"`, none of which the gateway reads. Quoting, indices and list syntax live here.
 - `parseExpression(str)` — **real recursive-descent parser** (lexer + Pratt-style parser) →
-  condition tree. Guarantees visual↔CEL round-trips for the supported subset.
+  condition tree. Guarantees visual↔CEL round-trips for the supported subset. Returns `error` when
+  it threw; the `group` is then a placeholder and must not be read as a parse.
+- `evaluateCEL(str, ctx)` → `{ matched, warnings }` — **mock-only** evaluator for the simulation;
+  never a security boundary. It returns warnings instead of a bare `boolean` because the simulation
+  used to translate an undecidable condition into a silent `false`.
 - `validateCEL(str)` — lightweight linter (parens, quotes, `=`, dangling operators, parser warnings).
-- `evalCEL(str, ctx)` (in the store) — **mock-only** evaluator for the simulation; never a security boundary.
 - `src/lib/bifrostQuery.ts` — CEL → Bifrost's react-querybuilder JSON (`celToBifrostQuery`).
 
 Supported variables match Bifrost: `model`, `provider`, `request_type`, `headers[...]`, `params[...]`,
 `team_name`, `customer_id`, `virtual_key_name`, `budget_used`, `tokens_used`, `request`,
 `request_size`, `time.hour`, `complexity_tier`.
 Operators: `== != > < >= <= in startsWith endsWith contains matches`, combined with `&& || !`.
-**`src/lib/cel.ts` is the authority for this list** — if it disagrees with the code here, the code wins.
+**`CEL_FIELDS` is the authority for this list** — if this text disagrees with the code, the code wins.
+
+`complexity_tier` is deprecated but not gone: since Bifrost 2.6.0 the docs mark the Complexity
+Router as replaced by Routers in v3.0.0, which will migrate existing rules. Until that release
+ships, rules reading `complexity_tier` keep evaluating — do not remove the field or the node
+path on the strength of the deprecation alone. Routers are a separate gateway feature
+(`/api/routing/model-routers`, runs *after* routing rules) and are not modelled here.
+
+Two things the parser cannot represent, and callers must not assume otherwise:
+- `!(a && b)` is **flattened** with a warning. `negate` only ever applies to a single condition.
+- A field the union does not model (`virtual_key_id`) is **not** guessed: the parser keeps
+  the verbatim token on `CELCondition.token` and warns, and the compiler and the query
+  builder emit it as written. `field` stays `model` and drives only the visual editor.
+
+That second one drives a rule worth stating: a parser warning is not one thing.
+`celToBifrostQueryObject` withholds the payload for a *flattened negation* or *trailing
+tokens* — the tree would mean the opposite of the text — but keeps it for an *unknown
+field*, because the token travels along. Do not collapse that distinction to
+`warnings.length > 0`; it ships a rule inverted.
+
+## Rule shape
+
+`src/lib/ruleShape.ts` owns the decisions every path into a `RoutingRule` has to make the same way:
+`WEIGHT_GATE_EPSILON` / `WEIGHT_WARN_EPSILON` / `weightSum` / `normalizeWeights`,
+`queryForWrite` / `queryForRow`, `fallbacksForApi` / `fallbacksForConfig` / `fallbacksFromConfig`.
+Do not reintroduce a weight threshold, a `query` regeneration or a key-pinning rule in a caller —
+each was implemented in four places and the copies had drifted. Mappers stay in their own modules
+(`apiRuleToRouting` transport, `nativeRowToRule` SQL, `normalizeAiDraft` untrusted input); they call
+in here for the decision.
+
+**"What will Bifrost refuse?" is a second question and it has one answer too:**
+`rejectionReason` (per rule) and `rejectedForWrite` (over a list) live in `src/lib/sync.ts`. The API
+batch uses them hard, because one 400 aborts the batch; `downloadDb` uses them to refuse the export.
+Do not write a third weight or `scope_id` check in a caller — `validateGraph` also judges these, but
+on the **graph**, where a zero weight was previously missing entirely while the sum check passed it.
+A weight ≤ 0 is an error on the gateway and has to be an error on the canvas.
 
 ## Custom nodes / edges
-
 - All nodes render through `canvas/nodes/BaseNode.tsx` (frosted card, accent bar, directional
   ports, diagnostic ring). Node bodies live in `nodes/*`.
 - Register new node types in **two** places: `FlowCanvas.tsx` (`nodeTypes`) and the drag palette
@@ -100,11 +158,14 @@ Each of these was hit for real; several cost silent data loss or a silent 403. F
 **Writing to the gateway**
 - **An empty diff is not a success signal.** `syncNow` reports `idle` and a fresh `lastSyncedAt`
   whether it wrote ten rules or zero, so "the chip is green" proves nothing about the gateway.
-  Verify a write by re-reading the panel. The diff source must be `getCanvasRules()` — `state.rules`
-  is a snapshot taken at connect time and is **not** updated by canvas edits, so diffing against it
-  compares the gateway with itself and silently pushes nothing.
+  Verify a write by re-reading the panel.
+- **There is no `state.rules` — do not add one back.** The store used to hold a connect-time snapshot
+  beside the canvas, and diffing or reading it compared the gateway with itself, or exported the
+  snapshot to disk while the canvas said something else. Every reader projects from the canvas now:
+  `getCanvasRules()` in the store, `workflowToRules(nodes, edges)` in components. A cache would
+  reintroduce exactly the bug, with a second way to go stale.
 - **The gateway holds UNIQUE (scope, priority).** A swap of 0 and 1 cannot be written sequentially —
-  the first rule takes the priority the second still holds, and the gateway answers 500. Only rules
+  the first rule takes the priority the second still holds, and the gateway answers 409 (vor 2.3.0: 500). Only rules
   whose *target* priority is occupied need `planPriorityPhases` to step them out of the way first;
   the file-mode schema has no such constraint, so drag-and-drop works locally and only breaks at the
   gateway. The mock simulates it (`mock-bifrost.mjs`, `priorityTaken`) — without that simulation every
@@ -121,6 +182,25 @@ Each of these was hit for real; several cost silent data loss or a silent 403. F
   strings. Do not add a provider whitelist to the client — it runs behind the gateway and blocks
   rules that would have worked. `providerWarnings` is a hint shown before the push, deliberately not
   a blocker.
+- **The mode is one decision, not four assignments.** `connectionSource` (reactive state) and the
+  two module handles `activeDb` / `activeApi` have to move together. They were set at five places
+  and four of them forgot the file side: "Open another database" set `activeDb`, left
+  `connectionSource === 'api'` and left the old client alive — so every canvas edit went through
+  `markDirty` → `scheduleSync()` → the gateway the user had just left. Go through `openFileSource()`;
+  do not assign `activeDb` directly, and do not add a sixth connect path that does.
+- **A guard belongs where the fact is, not where the button is.** The SQL browser's file-mode check
+  was `disabled={isApi}` in the TopBar — three levels above the panel that reads `activeDb`, which
+  returned `?? []` and rendered an empty table that looks like an empty database. `openSqlBrowser()`
+  is the only door; `setSqlBrowserOpen(true)` bypasses the reason and stays for `App.tsx`'s close.
+- **`store.error` is the only error channel, and it must have a reader.** It was read by
+  `ConnectScreen` alone, so a failed save was an uncaught error in a React event handler
+  (`onClick={saveToDb}` with `saveToDb` rethrowing) that the user never saw. Set `error`; do not
+  `throw` out of a store action that a component calls directly.
+- **The editor may hold an unfinished rule; the exported file may not.** `saveToDb` writes to an
+  in-memory SQLite and stays unblocked. `downloadDb` is the step that leaves the studio, so it is
+  the one that refuses — via `rejectedForWrite`, the same list `sync.ts` uses for the API batch.
+  Read the DB there, not the canvas: the exported bytes are the DB's, and an unsaved canvas edit is
+  not in them yet.
 - Never round-trip a GET response into POST/PUT. `id`, `created_at`, `updated_at` and `scope` are in
   the read shape but not in any write schema. Go through `toWriteShape` / `toUpdateShape`.
 - `scope`/`scope_id` are absent from the update schema. Moving a rule between scopes is delete +
@@ -128,6 +208,11 @@ Each of these was hit for real; several cost silent data loss or a silent 403. F
 - `targets` in a PUT replaces the entire list. A partial `targets` array silently drops routes.
 - Generate `query` from CEL on every push, or Bifrost's rule builder drifts from the canvas.
 - Never let a server-only field (`ttft_timeout_ms`) enter the diff, or every sync writes.
+  **Seit 2.3.0 beschreibbar, und zwar an der Rule** — die Routing-Doku sagt ausdrücklich
+  „rule-level field, not a target field"; die ursprüngliche Changelog-Lesart (Target) war falsch.
+  Der Canvas hat kein Feld dafür und modelliert es bewusst nicht: es bleibt lesend in `ApiRule`,
+  wird aus `writeFingerprint` (`sync.ts`) ausgeschlossen und nie in `toWriteShape` /
+  `toUpdateShape` übernommen.
 - The version prefix and the rules suffix travel **together**: `/api/routing` + `/rules` =
   `/api/routing/rules`, but `/api/governance` + `/rules` is a path that does not exist — the legacy
   suffix is `/routing-rules`. Getting this wrong kills the <2.0.0 fallback while every test still
@@ -148,6 +233,10 @@ Each of these was hit for real; several cost silent data loss or a silent 403. F
   belongs to. `mapGatewayModels` reads the explicit `provider` field, else the id's first segment.
 - **The bridge must forward the query string.** It used to pass only `url.pathname`, which made
   every paged call answer with page one — an endlessly repeated first page rather than an error.
+- **`gateway` is a reserved first path segment** (since Bifrost 2.6.0): a `server.base_path` whose
+  first segment is `gateway` is refused at startup, because the gateway now owns `/gateway` for
+  Claude Code sign-in. A base path that worked on 2.5.0 can therefore fail the upgrade — the error
+  arrives at gateway start, not in the studio.
 
 **Bridge (`scripts/local-bridge.mjs`)**
 - The management token has two sources and **the request wins over the environment**
@@ -211,3 +300,6 @@ Each of these was hit for real; several cost silent data loss or a silent 403. F
 **Serialization**
 - `annotation` nodes and `useUserSettings` visual elements are overlays. They must never reach the
   Bifrost routing tables, in either mode.
+
+
+

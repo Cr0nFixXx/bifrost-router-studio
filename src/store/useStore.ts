@@ -24,7 +24,8 @@ import { PORT_RULES } from '@/types/workflow';
 import { defaultData, newId } from '@/lib/nodeFactory';
 import { validateGraph, type Diagnostic } from '@/lib/validation';
 import { autoLayout, type FlowDirection } from '@/lib/layout';
-import { rulesToWorkflow, workflowToRules } from '@/lib/bifrostMapper';
+import { collectReachable, rulesToWorkflow, workflowToRules } from '@/lib/bifrostMapper';
+import { evaluateCEL } from '@/lib/cel';
 import { reorderWithinGroup } from '@/lib/ruleOrder';
 import { diffRules, type RuleDiff as HistoryDiff } from '@/lib/diff';
 import {
@@ -42,6 +43,7 @@ import {
   diffRules as diffRulesForSync,
   diffIsEmpty,
   providerWarnings,
+  rejectedForWrite,
 } from '@/lib/sync';
 import { useUserSettings } from '@/store/useUserSettings';
 import {
@@ -110,8 +112,11 @@ export interface SimInput {
   complexity_tier: string;
   budget_used: number;
   tokens_used: number;
+  /** Request rate — NOT the body size. That one is `request_size`. */
   request: number;
+  request_size: number;
   headers: Record<string, string>;
+  params: Record<string, string>;
   forcePrimaryFailure: boolean;
 }
 
@@ -126,7 +131,9 @@ const DEFAULT_SIM_INPUT: SimInput = {
   budget_used: 42,
   tokens_used: 31,
   request: 18,
+  request_size: 1200,
   headers: { 'x-tier': 'premium', 'x-region': 'us-east', client: 'claude' },
+  params: { stream: 'true' },
   forcePrimaryFailure: false,
 };
 
@@ -148,6 +155,11 @@ interface StudioState {
   dbKind: string | null;
   busy: boolean;
   dirty: boolean;
+  /**
+   * Der Fehlerkanal des verbundenen Zustands. `ConnectScreen` liest ihn beim
+   * Verbinden — alles danach hatte bis hierher keinen Leser, und ein Fehler beim
+   * Speichern war ein Uncaught Error im Event-Handler statt einer Meldung.
+   */
   error: string | null;
 
   /* graph */
@@ -178,7 +190,10 @@ interface StudioState {
   activeRightTab: 'inspector' | 'providers' | 'simulation' | 'rules' | 'history';
 
   /* bifrost data (mirror of the DB) */
-  rules: RoutingRule[];
+  // No `rules` here on purpose. It used to be a connect-time snapshot that
+  // canvas edits never touched, and three call sites wrote priorities back
+  // from it. Every reader projects from the canvas instead — `getCanvasRules()`
+  // is the single path, so nothing can go stale behind its back.
   providers: ProviderConfig[];
   modelCatalog: Array<{ id: string; provider?: string; label?: string; model?: string }>;
 
@@ -268,6 +283,17 @@ interface StudioState {
   setDashboardOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setSqlBrowserOpen: (open: boolean) => void;
+  /**
+   * The one door into the SQL browser.
+   *
+   * `setSqlBrowserOpen(true)` was reachable from anywhere once a caller
+   * skipped the `disabled` attribute in the TopBar, and the panel then showed
+   * an empty table — `listRoutingRulesTableRows` falls back to `?? []` when no
+   * handle is open, which reads exactly like an empty database. The check
+   * belongs where the handle is, not three levels up in a button.
+   */
+  openSqlBrowser: () => void;
+  clearError: () => void;
   setHelpOpen: (open: boolean) => void;
   setSearchOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
@@ -334,6 +360,27 @@ export const getApi = () => activeApi;
 const snapshot = (s: StudioState): HistorySnapshot => ({ nodes: s.nodes, edges: s.edges });
 
 /**
+ * Der Modus ist eine Entscheidung, keine Beobachtung.
+ *
+ * `connectionSource` und die beiden Handles mussten an fünf Stellen zusammen
+ * gesetzt werden, und vier davon haben es vergessen. Der Folgefehler ist
+ * Datenverlust: „Open another database" setzt `activeDb`, lässt aber
+ * `connectionSource === 'api'` stehen — jeder Canvas-Edit geht dann über
+ * `markDirty` an das Gateway, das der Nutzer gerade verlassen hat. Zusätzlich
+ * bleibt `activeApi` als Handle übrig, den kein Pfad mehr leert.
+ *
+ * Deshalb: jede Quelle kommt hier rein, und `activeApi` stirbt mit.
+ */
+function openFileSource(db: BifrostDb | null): void {
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = null;
+  activeDb?.close();
+  activeDb = db;
+  activeApi = null;
+  useStore.setState({ connectionSource: 'file', apiLabel: null, syncFailuresOpen: false });
+}
+
+/**
  * Pull rules from a live gateway and rebuild the canvas from them. Same path
  * `refreshFromDb` takes for a file — the canvas, inspector, validation and undo
  * do not care which of the two sources filled them.
@@ -345,8 +392,11 @@ async function openApiSession(transport: ApiTransport, label: string): Promise<v
   try {
     // Throws BifrostApiError(status 0) when the bridge or gateway is down.
     const rules = await api.listRules();
-    activeApi = api;
+    // Tear down whatever file was open before taking the gateway. Symmetric to
+    // `openFileSource`, which does the same for a stale client.
+    activeDb?.close();
     activeDb = null;
+    activeApi = api;
     const routingRules = rules.map(apiRuleToRouting);
     const { nodes, edges } = rulesToWorkflow(routingRules, { dedupeConditions: !store.expertMode });
     useStore.setState({
@@ -356,7 +406,6 @@ async function openApiSession(transport: ApiTransport, label: string): Promise<v
       apiLabel: label,
       dbFileName: null,
       dbKind: 'api',
-      rules: routingRules,
       providers: [],
       nodes,
       edges: syncChainEdges(nodes, edges),
@@ -382,7 +431,6 @@ function refreshFromApi(): void {
     const routingRules = remote.map(apiRuleToRouting);
     const { nodes, edges } = rulesToWorkflow(routingRules, { dedupeConditions: !store.expertMode });
     useStore.setState({
-      rules: routingRules,
       nodes,
       edges: syncChainEdges(nodes, edges),
       dirty: false,
@@ -501,7 +549,6 @@ export const useStore = create<StudioState>((set, get) => ({
   rightWidth: 420,
   activeRightTab: 'inspector',
 
-  rules: [],
   providers: [],
   modelCatalog: [],
 
@@ -528,10 +575,11 @@ export const useStore = create<StudioState>((set, get) => ({
     set({ connection: 'connecting', busy: true, error: null });
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
-      activeDb = await BifrostDb.open(buf);
-      set({ dbFileName: file.name, dbKind: activeDb.detectKind(), connection: 'connected', busy: false });
+      const db = await BifrostDb.open(buf);
+      openFileSource(db);
+      set({ dbFileName: file.name, dbKind: db.detectKind(), connection: 'connected', busy: false });
       get().refreshFromDb();
-      await cacheDb(activeDb.exportBytes(), file.name);
+      await cacheDb(db.exportBytes(), file.name);
     } catch (err) {
       set({ error: (err as Error).message, connection: 'disconnected', busy: false });
     }
@@ -540,7 +588,7 @@ export const useStore = create<StudioState>((set, get) => ({
   connectSample: async () => {
     set({ connection: 'connecting', busy: true, error: null });
     try {
-      activeDb = await createSampleDb();
+      openFileSource(await createSampleDb());
       set({ dbFileName: 'sample-bifrost.db', dbKind: 'bifrost-routing', connection: 'connected', busy: false });
       get().refreshFromDb();
     } catch (err) {
@@ -551,7 +599,7 @@ export const useStore = create<StudioState>((set, get) => ({
   createNew: async () => {
     set({ connection: 'connecting', busy: true, error: null });
     try {
-      activeDb = await BifrostDb.open();
+      openFileSource(await BifrostDb.open());
       set({ dbFileName: 'untitled-bifrost.db', dbKind: 'empty', connection: 'connected', busy: false });
       get().refreshFromDb();
     } catch (err) {
@@ -655,8 +703,9 @@ export const useStore = create<StudioState>((set, get) => ({
     try {
       const cached = await loadCachedDb();
       if (!cached) throw new Error('No cached session');
-      activeDb = await BifrostDb.open(cached.bytes);
-      set({ dbFileName: cached.fileName, dbKind: activeDb.detectKind(), connection: 'connected', busy: false });
+      const db = await BifrostDb.open(cached.bytes);
+      openFileSource(db);
+      set({ dbFileName: cached.fileName, dbKind: db.detectKind(), connection: 'connected', busy: false });
       get().refreshFromDb();
     } catch (err) {
       set({ error: (err as Error).message, connection: 'disconnected', busy: false });
@@ -677,7 +726,6 @@ export const useStore = create<StudioState>((set, get) => ({
       dbKind: null,
       nodes: [],
       edges: [],
-      rules: [],
       providers: [],
       modelCatalog: [],
       diagnostics: [],
@@ -702,7 +750,7 @@ export const useStore = create<StudioState>((set, get) => ({
     const rules = activeDb.listRules();
     const providers = activeDb.listProviders();
     const { nodes, edges } = rulesToWorkflow(rules, { dedupeConditions: !get().expertMode });
-    set({ rules, providers, nodes, edges: syncChainEdges(nodes, edges), dirty: false, selectedNodeId: null });
+    set({ providers, nodes, edges: syncChainEdges(nodes, edges), dirty: false, selectedNodeId: null });
     get().fetchModels();
     get().recompute();
   },
@@ -724,16 +772,32 @@ export const useStore = create<StudioState>((set, get) => ({
       // Persist providers edited in the UI.
       for (const p of get().providers) activeDb.upsertProvider(p);
       await cacheDb(activeDb.exportBytes(), get().dbFileName ?? 'bifrost.db');
-      set({ rules: activeDb.listRules(), providers: activeDb.listProviders(), dirty: false, busy: false });
+      set({ providers: activeDb.listProviders(), dirty: false, busy: false });
       get().recompute();
     } catch (err) {
-      set({ error: (err as Error).message, busy: false });
-      throw err;
+      // No `throw`: the Save button calls this straight from an onClick, so a
+      // throw here was an uncaught error in the event handler and the message
+      // never reached the screen. The banner is the channel.
+      set({ error: `Speichern fehlgeschlagen: ${(err as Error).message}`, busy: false });
     }
   },
 
   downloadDb: () => {
     if (!activeDb) return;
+    // The editor may hold an unfinished rule; the exported file may not. These
+    // are the rules the gateway answers 400 for, and the download is the step
+    // that leaves the studio. Read the DB, not the canvas — the bytes being
+    // exported are the DB's, and an unsaved canvas edit is not in them yet.
+    const rejected = rejectedForWrite(activeDb.listRules());
+    if (rejected.length > 0) {
+      set({
+        error:
+          `${rejected.length} Regel(n) würde Bifrost beim Upload ablehnen: ` +
+          `${rejected.map((r) => `${r.name} — ${r.reason}`).join(' · ')}. ` +
+          'Download abgebrochen.',
+      });
+      return;
+    }
     activeDb.ensureRoutingRuleQueries();
     const name = get().dbFileName ?? 'bifrost.db';
     downloadFile(name.replace(/\.(db|sqlite|sqlite3)$/i, '') + '.db', activeDb.exportBytes(), 'application/x-sqlite3');
@@ -1135,6 +1199,18 @@ export const useStore = create<StudioState>((set, get) => ({
   setDashboardOpen: (open) => set({ dashboardOpen: open }),
   setSettingsOpen: (open) => set({ settingsOpen: open }),
   setSqlBrowserOpen: (open) => set({ sqlBrowserOpen: open }),
+  openSqlBrowser: () => {
+    if (!activeDb) {
+      set({
+        error:
+          'Der SQL Browser liest direkt aus der SQLite-Datei. Im Gateway-Modus gibt es keine Tabelle — ' +
+          'verbinde eine Datei oder benutze die Diff-Ansicht.',
+      });
+      return;
+    }
+    set({ sqlBrowserOpen: true });
+  },
+  clearError: () => set({ error: null }),
   setHelpOpen: (open) => set({ helpOpen: open }),
   setSearchOpen: (open) => set({ searchOpen: open }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
@@ -1207,7 +1283,6 @@ export const useStore = create<StudioState>((set, get) => ({
     set({
       nodes,
       edges: syncChainEdges(nodes, get().edges),
-      rules: get().rules.map((r) => ({ ...r, priority: map[r.id] ?? r.priority })),
     });
     get().commit('reorder');
     get().markDirty();
@@ -1250,7 +1325,6 @@ export const useStore = create<StudioState>((set, get) => ({
     set({
       nodes,
       edges: syncChainEdges(nodes, get().edges),
-      rules: get().rules.map((r) => ({ ...r, priority: map[r.id] ?? r.priority })),
     });
     get().commit('reorder');
     get().markDirty();
@@ -1350,7 +1424,6 @@ export const useStore = create<StudioState>((set, get) => ({
     set({
       nodes,
       edges,
-      rules: activeDb ? activeDb.listRules() : rules,
       providers: providers ?? get().providers,
     });
     get().commit('restore');
@@ -1405,34 +1478,42 @@ async function simulate(nodes: WFNode[], edges: Edge[], input: SimInput = DEFAUL
     customer_id: input.customer_id,
     virtual_key_name: input.virtual_key_name,
     complexity_tier: input.complexity_tier,
+    // `request` is a rate; `request_size` is the body size in bytes. Two distinct
+    // gateway variables, easy to confuse — the inspector labels the first "(rate)".
+    request: input.request,
+    request_size: input.request_size,
     budget_used: input.budget_used,
     tokens_used: input.tokens_used,
-    request: input.request,
     headers: input.headers ?? {},
-    params: {},
+    params: input.params ?? {},
+    // The simulated request arrives now, so the clock is not a playground field.
+    time: { hour: new Date().getHours() },
   };
 
   const triggers = nodes.filter((n) => n.data.kind === 'trigger');
   const projectedRules = workflowToRules(nodes, edges);
   const ruleForTrigger = (t: WFNode) => projectedRules.find((r) => r.id === ((t.data as any).ruleId ?? t.id));
+  const evalNotes: string[] = [];
   const evaluate = (expr: string): boolean => {
-    try {
-      return evalCEL(expr, ctx);
-    } catch {
-      return false;
-    }
+    const out = evaluateCEL(expr, ctx);
+    for (const w of out.warnings) evalNotes.push(w);
+    return out.matched;
   };
 
   const sorted = [...triggers].sort((a, b) => ((a.data as any).priority ?? 0) - ((b.data as any).priority ?? 0));
   const matched = sorted.find((t) => evaluate(ruleForTrigger(t)?.cel_expression ?? (t.data as any).celExpression ?? 'true'));
 
+  const note = (t: WFNode) => {
+    if (evalNotes.length === 0) return undefined;
+    return `not evaluable: ${[...new Set(evalNotes)].join('; ')}`;
+  };
   for (const t of sorted) {
     path.push({
       nodeId: t.id,
       kind: 'trigger',
       label: t.data.label,
       status: t.id === matched?.id ? 'current' : 'pending',
-      note: t.id === matched?.id ? 'condition matched' : 'evaluated, no match',
+      note: t.id === matched?.id ? 'condition matched' : (note(t) ?? 'evaluated, no match'),
     });
   }
 
@@ -1448,21 +1529,11 @@ async function simulate(nodes: WFNode[], edges: Edge[], input: SimInput = DEFAUL
     adj.set(e.source, list);
   });
 
-  const reachable = (startId: string, kind: string): WFNode[] => {
-    const out: WFNode[] = [];
-    const seen = new Set<string>([startId]);
-    const queue = [...(adj.get(startId) ?? [])];
-    while (queue.length) {
-      const id = queue.shift()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const node = nodes.find((n) => n.id === id);
-      if (!node) continue;
-      if (node.data.kind === kind) out.push(node);
-      else queue.push(...(adj.get(id) ?? []));
-    }
-    return out;
-  };
+  /** The one traversal, in node form — `bifrostMapper` owns the algorithm. */
+  const reachable = (startId: string, kind: string): WFNode[] =>
+    collectReachable(startId, edges, kind, nodes)
+      .map((id) => nodes.find((n) => n.id === id))
+      .filter((n): n is WFNode => !!n);
 
   const pathTo = (startId: string, endId: string): WFNode[] => {
     const queue: Array<{ id: string; path: string[] }> = [{ id: startId, path: [startId] }];
@@ -1542,7 +1613,7 @@ async function simulate(nodes: WFNode[], edges: Edge[], input: SimInput = DEFAUL
   if (primaryOk) {
     path.push({ nodeId: fallbackAnchor.id, kind: fallbackAnchor.data.kind, label: fallbackAnchor.data.label, status: 'done', note: '200 OK' });
   } else {
-    path.push({ nodeId: fallbackAnchor.id, kind: fallbackAnchor.data.kind, label: fallbackAnchor.data.label, status: 'fail', note: 'upstream 503' });
+    path.push({ nodeId: fallbackAnchor.id, kind: fallbackAnchor.data.kind, label: fallbackAnchor.data.label, status: 'fail', note: 'upstream error (4xx/5xx)' });
     for (const fb of fallbacks) {
       const ok = Math.random() > 0.2;
       fallbacksTried.push(`${fb.data.label}`);
@@ -1558,23 +1629,6 @@ async function simulate(nodes: WFNode[], edges: Edge[], input: SimInput = DEFAUL
   }
 
   return { matched: true, chosenTarget: (chosenModel ?? chosen).data.label, fallbacksTried, elapsedMs: performance.now() - start, path };
-}
-
-/**
- * Tiny CEL evaluator for the supported subset of variables/operators, used only
- * to drive the mock simulation. NOT a security boundary.
- */
-function evalCEL(expr: string, ctx: Record<string, unknown>): boolean {
-  if (!expr || expr.trim() === 'true') return true;
-  const jsExpr = expr
-    .replace(/\.contains\(/g, '.includes(')
-    .replace(/\.matches\(([^)]+)\)/g, (_m, pattern) => `.match(new RegExp(${pattern}))`);
-  const keys = Object.keys(ctx);
-  const fn = new Function(
-    ...keys,
-    `"use strict"; try { return !!(${jsExpr}); } catch(e){ return false; }`,
-  );
-  return Boolean(fn(...keys.map((k) => ctx[k])));
 }
 
 /** Convenience selector for the currently selected node. */

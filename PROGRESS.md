@@ -1350,3 +1350,566 @@ der Push durchging.
 - `gateway-smoke`: **31/31** (vorher 28). Der Mock hat die beiden Fallen eingebaut, die den echten
   Bug ausgelöst haben — ein Modell mit `owned_by: "meta"` und eine Fünf-Zeilen-Seite. Der
   Query-String-Bug der Bridge fiel genau deshalb auf.
+
+## v0.2.9 Build 26100802 — Eine Projektion: `state.rules` entfernt ✅
+
+### Auslöser
+Ein Architektur-Review (Kandidaten A–E, see `/tmp/architecture-review-20261007-232945.html`)
+zeigte, dass die letzten acht Commits ausnahmslos Sync-/API-Fixes waren — jeder davon ein
+Einzelfall an einer anderen Stelle derselben Logik. Das war kein Zufall, sondern ein fehlender
+Seam. Der erste Kandidat daraus war die Frage, ob `rules` im Store überhaupt etwas hält.
+
+### Was wirklich kaputt war
+`rules: RoutingRule[]` war ein **Connect-Snapshot** neben dem Canvas. Canvas-Edits zogen nicht nach.
+`syncNow` diffe deshalb korrekt `getCanvasRules()` — das war der Fix aus `4ce1938` („Synchronisieren
+schrieb nichts"). Drei weitere Call-Sites vertrauten dem Snapshot trotzdem:
+
+- **`TopBar.tsx:91` — der teuerste Fund.** `toLiteLLM` und `toOpenAIModelGroups` bekamen
+  `useStore((s) => s.rules)`. Regel auf dem Canvas umbenennen, LiteLLM-YAML exportieren → die Datei
+  enthält den **alten** Namen. Stiller Datenverlust beim Export.
+- **`reorderRulePriority` (:1210)** und **`reorderRulesByIds` (:1253)** schrieben beide
+  `rules: get().rules.map(r => ({ ...r, priority: map[r.id] ?? r.priority }))` zurück. Die Priority
+  kommt aus `data.priority` am Trigger-Knoten — der Snapshot-Write war reine Buchhaltung, die
+  zufällig den Wert zurücksetzte, den der Canvas gerade gesetzt hatte.
+- **`RulesPanel.tsx:37`** `rules.length ? rules : storedRules` — der Fallback ist unerreichbar: jeder
+  Pfad, der `rules` füllte, baute die Nodes aus genau diesen Rules, also ist die Canvas-Projektion
+  leer ⟺ `rules` leer.
+
+### Änderungen
+- [x] `StudioState.rules` entfernt, mit allen neun Schreibstellen (`openApiSession`,
+      `refreshFromApi`, `refreshFromDb`, `saveToDb`, `disconnect`, `applyRuleset`, beide Reorder).
+      Die umgebenden Locals (`routingRules`, `activeDb.listRules()`) bleiben — sie speisen
+      `rulesToWorkflow` bzw. den Config-Export.
+- [x] `TopBar` und `RulesPanel` projizieren jetzt selbst über `workflowToRules(nodes, edges)` —
+      mit `useMemo` auf `[nodes, edges]`. Damit ist der Export-Bug behoben.
+- [x] `syncNow.test.ts:66` `rules: []` entfernt. Kein Verhaltenswechsel, aber unter `strict` ein
+      Excess-Property-Fehler — musste im selben Commit fallen.
+- [x] Neu `src/store/rules.test.ts`: Reorder wirkt sofort in `getCanvasRules()`, und eine
+      Canvas-Edit ist dort sichtbar. Damit ist die Invariante festgenagelt.
+- [x] `CLAUDE.md`: die Gotcha wurde von der Warnung („nimm nicht `state.rules`") auf die
+      Invariante umgeschrieben („es gibt kein `state.rules` — füg es nicht wieder hinzu").
+
+### Bewusst nicht gemacht
+- **Keine Memoization von `workflowToRules`.** ~9 Store-Stellen und 6 Komponenten rufen sie auf, ein
+  reiner BFS über einen Graphen im Speicher. Ein Cache auf `nodes`/`edges` wäre die zweite Sache,
+  die veralten kann — genau der Fehler, den diese Runde beseitigt.
+- **Kein `queryForWrite`-Determinismus** (kommt in Kandidat A): stabile ids würden den
+  `writeFingerprint`-Ausschluss ersetzen, ändern aber den Payload für das Gateway-Dashboard.
+  Verschoben nach `TODO.md`.
+
+### Validierung
+- `npm run typecheck` clean. Die drei erwarteten Fehler (TopBar, RulesPanel, syncNow.test) waren
+  die vollständige Liste der Leser — kein viertes Opfer.
+- Vitest: **117 Tests in 17 Dateien**, grün (vorher 115 in 16 — `syncNow.test.ts` fehlte in der
+  `TESTING.md`-Tabelle, mit ergänzt).
+- `npm run build` erfolgreich.
+- Noch **nicht** manuell geprüft: der Export-Fall im Browser (Canvas-Edit → LiteLLM-YAML → neuer
+  Name in der Datei). Der Test pinnt die Projektion, nicht den Klickpfad.
+
+## v0.2.9 Build 26101019 — unbekannte CEL-Felder behalten ihren Namen ✅
+
+### Auslöser
+Der zweite Rest aus Runde 2: `celTokenToField`s `default:`-Zweig, in `TODO.md` als
+„riskante Nebenwirkung: schreibt öfter `query: null`" notiert. Der User wählte Variante
+(b): **Original-CEL statt Zuordnung** — der `query`-Vertrag bleibt erhalten, die
+Falschzuordnung verschwindet.
+
+### Der Fehler
+`celTokenToField` (`cel.ts:56`) hatte einen `default:`-Zweig auf `{ field: 'model' }`.
+Ein Feld, das die Studio-Union nicht kennt, wurde also zu `model`. Die Kette:
+
+```
+virtual_key_id == "vk_1"          ← was der User tippt
+  → parseExpression               → { field: 'model', value: 'vk_1' }
+  → compileGroup                  → model == "vk_1"
+  → toWriteShape (bifrostApi:160) → queryForWrite parst den String ein zweites Mal
+                                  → gleiche Falschzuordnung
+```
+
+Das Gateway bekam eine Query, die auf das Modell prüft. `CLAUDE.md` nennt die Regenerierung
+von `query` aus CEL als Vertrag — der Vertrag blieb formal erfüllt und war inhaltlich falsch.
+
+### Der Fix
+`celTokenToField` gibt `null` zurück statt zu raten. Der Parser legt das Token dann auf
+`CELCondition.token` ab und warnt. `emitCondition` und `conditionToBifrostQuery` benutzen
+`token`, wenn es gesetzt ist — der Feldname geht genau so raus, wie er reingekommen ist.
+`field` treibt nur noch den visuellen Editor, und der hat für ein nicht modelliertes Feld
+keinen Knoten.
+
+**Nicht billiger gewesen:** In `celToBifrostQueryObject` stand `if (warnings.length > 0)
+return null`. Die neue Unknown-field-Warnung hätte damit jedes `query` gekillt — das war
+Variante (a), nicht (b). Nach dem Weglassen der Prüfung per Probe gemessen:
+
+```
+!(provider == "a" && team_name == "b")  ==>  {combinator: "and", rules: [a, b]}
+```
+
+**Die Negation war weg.** Aus `!(a && b)` wurde `a && b` — das exakte Gegenteil der Regel,
+freiwillig ans Gateway geschickt. Jetzt gilt: nur eine *Unknown-field*-Warnung ist harmlos
+(der Token reist mit), eine *geflachte Negation* oder *Trailing Tokens* nicht.
+
+### Verifikation
+201 Tests in 19 Dateien (11 neue), gateway-smoke **31/31**. Die drei Fälle, die das
+Verhalten festnageln, stehen in `bifrostQuery.test.ts`: unmodelliertes Feld wird
+durchgereicht, geflachte Negation wird abgelehnt, Trailing Tokens werden abgelehnt.
+
+Ohne Probe wäre (b) ein stiller Datenfehler gewesen — die 190 bestehenden Tests waren
+nach dem ersten Umbau alle grün.
+
+## v0.2.9 Build 26101019 — der Wizard baut CEL jetzt über `compileGroup` ✅
+
+### Auslöser
+Der Rest aus Runde 2: `RuleChainWizard.quickCelExpression`, in `TODO.md` notiert als „echter Bug,
+nicht testbar". Der zweite Teil war falsch.
+
+### Der Fehler
+Der Wizard baute seinen Ausdruck per String-Interpolation:
+
+```
+${form.field} ${form.op} "${form.value}"
+```
+
+Daraus kamen drei Dinge, die das Gateway nicht liest:
+- `budget_used == "42"` — numerische Felder erwarten eine Zahl, nicht einen String
+- `time_hour == "9"` — `time_hour` ist der Union-Name, die Gateway-Variable heißt `time.hour`
+- `complexity_tier in "a, b"` — `in` braucht eine Liste in Klammern
+
+Der visuelle Pfad im selben Wizard nutzte `applyCelGroup` → `compileGroup`. Also zwei
+Erzeugungswege, verschiedene Ergebnisse, für denselben Zweck: der Wizard konnte eine Regel
+bauen, die der Editor nie gebaut hätte.
+
+### Der Fix — und warum doch testbar
+Nicht jsdom. `compileCondition(field, op, value, headerName)` in `cel.ts` ist die einzige
+Stelle, die einen Bedingungs-String erzeugt, und `quickCelExpression` ist ersetzt. Die
+Entscheidung lag nie im Wizard — sie lag nirgends, sie war Copy-Paste-String-Formatierung.
+Liegt sie in `cel.ts`, ist sie mit dem Rest testbar, ohne die Testumgebung anzufassen.
+
+### Verifikation
+190 Tests in 19 Dateien (8 neue). Der entscheidende Fall ist der letzte: für jedes Feld und
+jeden erlaubten Operator muss das Ergebnis warnungsfrei zurück-parsen. Der Test hätte
+`time_hour` und das ungeklammerte `in` sofort gefangen.
+
+## v0.2.9 Build 26100823 — `cel.ts` wird Ausführungs- und Vokabular-Autorität ✅
+
+### Auslöser
+Kandidat D aus dem Architektur-Review. Der Review nannte ihn „worth exploring" — das Vermessen für
+diesen Plan hat etwas Schlimmeres gefunden: **die Simulation entschied anders als das Gateway, ohne
+Fehler und ohne Log**, und ihr Ergebnis ging in den AI-Kontext (`AiAssistantPanel.tsx:40` →
+`useAiAssistant.ts:250`).
+
+### Was wirklich kaputt war
+- **`in` war JS-`in`.** `evalCEL` (`useStore.ts:1549`) reichte den Ausdruck nach zwei String-Rewrites
+  an `new Function`. `complexity_tier in ["COMPLEX","REASONING"]` prüfte damit Array-**Indizes** —
+  Index 0 existiert, Index 1 nicht, also immer `false`. Bedingungen mit `in` haben nie matcht.
+- **`time.hour` und `request_size` fehlten im Kontext** (`useStore.ts:1396-1409`). Der generierte Code
+  hatte einen `catch`, der `false` zurückgab. Unsichtbar. `cel.test.ts:47` dokumentiert
+  `time.hour >= 0 && time.hour < 6` als unterstütztes Konstrukt — die Simulation konnte es nie
+  auswerten.
+- **`params` war fest `{}`.** Jede `params[...]`-Bedingung likewise.
+- **Sechs Feldtabellen.** `cel.ts` `FIELD_TO_CEL`, `bifrostQuery.ts` `FIELD_MAP`,
+  `InspectorPanel.tsx` `FIELDS`, `RuleChainWizard.tsx` `WIZARD_FIELDS` — letztere mit **13** Feldern,
+  `request` fehlte. Dazu `KNOWN_FIELDS` (null Leser, vier Felder die es in `CELField` nicht gibt) und
+  `OPS` (null Leser) in `cel.ts`. Ein neues Feld verlangte Änderungen an sechs Dateien, ohne
+  Compilerfehler wenn eine fehlte.
+
+### Was geändert wurde
+- **`CEL_FIELDS: Record<CELField, CELFieldSpec>`** in `cel.ts` — Label, CEL-Token, `numeric`-Flag.
+  Als `Record` typisiert: ein neues `CELField`-Member bricht `tsc`. Genau der Compilerfehler, der
+  ausblieb. Inspector und Wizard lesen die Tabelle, `bifrostQuery` nutzt `queryFieldName` als
+  Projektion, `isNumericField` ist ein Tabellenzugriff.
+- **`evaluateCEL(str, ctx)` → `{ matched, warnings }`**, auf dem `CELGroup`-Baum aus
+  `parseExpression`. Nicht `boolean` und nicht `throw`: ein `boolean` kann „matcht nicht" nicht von
+  „kann ich nicht sagen" unterscheiden — das war die Fehlerursache; ein `throw` bricht `simulate`
+  ab, das den ersten passenden Trigger sucht. Ein Feld, das der Kontext nicht liefert, erzeugt eine
+  Warnung. Die Kommaliste für `in` teilt sich mit `emitValue` — zwei Aufspaltungen würden
+  gegeneinander driften.
+- **`ParseResult.error`** unterscheidet Parse-Fehler von der Platzhaltergruppe. Ohne das liefe der
+  Evaluator auf `newGroup()` und meldete `model == ""` → `false`, ohne Warnung.
+- **Kontext vervollständigt:** `time.hour` aus der Uhr (kein Playground-Feld — die Anfrage kommt
+  jetzt), `request_size` und `params` als echte `SimInput`-Felder mit Panel-Bedienung. Header
+  case-insensitiv, wie HTTP es verlangt.
+- **`resolveFallbackEdit`** in `modelRefs.ts`. `updateFb` rief `providerOptions` mit zwei Argumenten
+  und ließ das dritte weg, das `ProviderDropdown` übergibt. Folge: ein Provider, der weder konfiguriert
+  noch im Katalog ist, konnte nicht inferiert werden, `fallbackFromParts` bekam `''`, und der
+  Fallback-Eintrag verschwand beim Tippen im Modell-Feld — während das Datalist genau diesen Wert
+  anbot. Die Regel war einmal implementiert, ohne Test, an einer Stelle.
+- **Gelöscht:** `evalCEL` (16 Zeilen `new Function`), `KNOWN_FIELDS`, `OPS`, `FIELD_TO_CEL`,
+  `isNumericField`, `bifrostQuery.FIELD_MAP`, die Wizard-Tabellen, und vier tote Funktionen in
+  `InspectorPanel.tsx` (`ConditionEditor`, `ProviderSelect`, `ModelSelect`, `ComplexityEditor` — alle
+  mit null Aufrufern).
+
+### Verifikation
+182 Tests in 19 Dateien, `npm run build` durch, gateway-smoke **31/31**.
+
+Die Simulationstests sind der eigentliche Beweis, weil sie den Storepfad fahren und nicht nur die
+Funktion: `src/store/simulation.test.ts` ruft echte `runSimulation()`-Aufrufe gegen einen echten
+Canvas auf. `in`, `time.hour`, `request_size`, `params` und Header-Case matchen jetzt — **alle sechs
+Fälle lieferten vorher `false`**. Eine kaputte Regex meldet `not evaluable: invalid regex` als Notiz
+statt still `false`.
+
+### Bewusst nicht gemacht
+- **`RuleChainWizard.quickCelExpression`** baut CEL per String-Interpolation: numerische Werte immer
+  gequotet (`budget_used == "42"`), `time_hour` statt `time.hour`, `in` ohne Klammern. Echter Bug —
+  aber die Datei ist ohne jsdom nicht testbar, und der Blast Radius ist eine Wizard-UI. Steht in
+  `TODO.md`.
+- **`celTokenToField` streng machen.** Der `default:`-Zweig fällt still auf `model`; `virtual_key_id
+  == "x"` parst zu `model == "x"` ohne Warnung. Ein strenger Parser lässt `celToBifrostQueryObject`
+  öfter `null` liefern, und `ruleShape.queryForWrite` schreibt dann öfter `query: null`. Echter
+  Verhaltenswechsel im Sync, eigener Commit. Steht in `TODO.md`.
+- **`ValueEditor.requestTypes` (9 Werte) gegen `REQUEST_TYPES` (7).** Die Union ist zu eng, nicht
+  der Inspector zu weit — `aiDraft.ts:72` erzeugt `request_type == "responses"`, was in
+  `REQUEST_TYPES` fehlt. Gateway-Frage, keine Refactor-Frage.
+- **`syncMirror` / `setRoute` / `removeRoute`** aus `InspectorPanel` wandern nicht. Dünne Hüllen um
+  `updateNodeData`; eine extrahierte Funktion hätte einen Aufrufer und würde den Body nur verschieben.
+
+## v0.2.9 Build 26100803 — `ruleShape`: die geteilten Entscheidungen an einem Ort ✅
+
+### Auslöser
+Direkte Fortsetzung von Build 26100802. Kandidat A aus demselben Review: „Wie wird aus einer Regel
+ein Gateway-Write" war viermal unabhängig implementiert, und drei dieser Entscheidungen waren an
+mehreren Stellen mit **verschiedenen** Ergebnissen belegt.
+
+### Was wirklich kaputt war
+- **Gewichtssummen: drei Schwellen für dieselbe Frage.** `sync.ts:49` wirft bei `>1e-6`,
+  `validation.ts:94` warnt bei `>0.001`, `aiDraft.ts:173` normalisiert still bei `>0.001`, und
+  `InspectorPanel.tsx:607` rechnet die Summe ein viertes Mal inline. Ein Gewicht von `0.9995` ist im
+  Sync ein Fehler, in der Simulation nicht existent.
+- **`query` hatte zwei gegenläufige Policies.** `bifrostApi.ts:171` regeneriert immer aus dem CEL,
+  `bifrostDb.ts:415/451` behält den gespeicherten Wert, wenn das CEL unverändert ist. `sync.ts:97`
+  braucht einen Sonderfall („trägt eine frische uuid, kann nie gleich sein"), nur um die erste
+  Policy zu umgehen.
+- **Fallback-Pinning: vier Pfade, zwei Implementierungen.** `modelRefs.ts` entscheidet, dann
+  projizieren `bifrostApi.ts:149`, `bifrostMapper.ts:159` und `bifrostDb.ts:833` — die letzten
+  beiden unabhängig voneinander.
+- **`splitModelId` war zweimal da.** `sync.ts:84` machte `f.split('/')[0]` per Hand nach, ohne Test.
+- **`collectReachable` dreifach dupliziert**, keine der drei exportiert (`bifrostMapper.ts:33`,
+  `validation.ts:46`, `useStore.ts:1447`) — dieselbe BFS mit demselben `chainout`/`chainin`-Ausschluss.
+
+### Änderungen
+- [x] Neu `src/lib/ruleShape.ts`. Besitzt **Entscheidungen, nicht Mapper**: `apiRuleToRouting`
+      bleibt im Transportmodul, `nativeRowToRule` im SQL-Modul, `normalizeAiDraft` bleibt
+      Untrusted-Input-Behandlung. `rulesToWorkflow` ist ohnehin kein Normalisierer, sondern die
+      inverse Projektion. Interface: `WEIGHT_GATE_EPSILON`, `WEIGHT_WARN_EPSILON`, `weightSum`,
+      `normalizeWeights`, `queryForWrite`, `queryForRow`, `fallbacksForApi`, `fallbacksForConfig`,
+      `fallbacksFromConfig`.
+- [x] `normalizeWeights` gibt ein **neues** Array zurück. `aiDraft.ts` mutierte in place und las
+      danach `targets[last]` neu — eine Umstellung, die die Auswertungsreihenfolge ändert. Der
+      Test `aiDraft.test.ts` (unverändert, grün) ist der Beweis, dass es ein Umzug war.
+- [x] `collectReachable` wird aus `bifrostMapper.ts` exportiert; die beiden Kopien in
+      `validation.ts` und `useStore.ts` sind gelöscht. Bewusst **nicht** nach `ruleShape` — Graph-
+      Traversal ist keine Regelform.
+- [x] `sanitizeFallback` gelöscht (kein Aufrufer außerhalb `bifrostApi.ts`), ersetzt durch
+      `fallbacksForApi`.
+- [x] `sync.ts:84` nutzt jetzt `fallbackToParts(f).provider`.
+- [x] Neu `ruleShape.test.ts` (21 Fälle) und `providerWarnings`-Tests in `sync.test.ts` — die
+      Funktion war exportiert, pur und hatte **null** Tests.
+- [x] `bifrostDb.test.ts`: der Reuse-Zweig von `queryForRow` hatte keinen Fall. Neu: natives Schema,
+      `updateRule` auf ein Nicht-CEL-Feld → Query-String byte-identisch, plus Gegenprobe.
+
+### Ein Bug, den der neue Test gefunden hat
+`fallbacksForApi` war zuerst über `fallbackToParts(...).key_id` gebaut. Das löst auch
+`provider_key_name` auf — ein **config.json-Name**, der als `key_id` ans Gateway geht und dort
+nichts pinnt. Der alte `sanitizeFallback` hat das Alias verworfen; die neue Funktion muss es
+ebenfalls. Jetzt liest sie `fb.key_id` direkt. Der Kommentar an der Stelle sagt, warum.
+
+Zweiter Fund beim selben Test: `fallbacksForApi` gab ohne Pin die kompakte String-Form
+(`"openai/gpt-4o"`) zurück, wo `sanitizeFallback` ein Objekt lieferte. Das hätte den Payload
+verändert. Ein Objekt bleibt jetzt ein Objekt.
+
+### Abgelehnt
+- Ein gemeinsamer `toRoutingRule(raw: unknown)`-Trichter für die vier Mapper — vier strukturell
+  unähnliche Eingaben, eine imaginäre Interface.
+- `WeightPolicy` als injizierbare Konfiguration — zwei Konstanten mit dokumentiertem Grund.
+- `collectReachable` in `ruleShape` — Traversal ist Graph-Sache.
+- **`queryForWrite` mit deterministischen ids.** Stabile ids aus Feld/Op/Wert würden den
+  `writeFingerprint`-Ausschluss ersetzen — verlockend, aber es ändert den Payload, den das
+  Gateway-Dashboard bekommt. Notiert in `TODO.md`, nicht hier.
+
+### Validierung
+- `npm run typecheck` clean, `npm run build` erfolgreich.
+- Vitest: **144 Tests in 18 Dateien**, grün (vorher 115 in 16). `aiDraft.test.ts`,
+  `modelRefs.test.ts`, `bifrostMapper.test.ts`, `validation.test.ts` blieben unverändert — dass sie
+  weiter grün sind, ist der Beweis, dass jeder Schritt ein Umzug war.
+- `gateway-smoke`: **31/31**. Geprüft wurde unter anderem „Ungültige Gewichte werden abgewiesen
+  statt gepusht" — das ist die Schnittstelle zwischen `rejectionReason` mit
+  `WEIGHT_GATE_EPSILON` und dem, was der Mock antwortet.
+
+## v0.2.9 Build 26101020 — Kandidat C: die Prämisse fiel, drei Befunde kamen dafür ✅
+
+### Ausgangslage
+Kandidat C stand aus dem Architektur-Review als „RuleSource-Seam: 141 `StudioState`-Members,
+28 Modus-ifs, 2–4 h". **Vor der Umsetzung nachgemessen, und die Prämisse hält nicht:**
+
+| Behauptung | Befund |
+| --- | --- |
+| 28 Modus-ifs | **2** echte `connectionSource`-Vergleiche. Die 33 `activeDb`-Treffer sind `if (!db) return` — Guards, keine Verzweigung |
+| Seam fehlt | `ruleShape.ts` **ist** der Seam, deckt die drei echten Dualitäten (weights, fallbacks, query) |
+| `syncNow`/`saveToDb` = zwei Modi einer Funktion | Nein. Bidirektionaler Sync gegen `UNIQUE(scope, priority)` vs. Totalersetzung einer lokalen Datei. Gemeinsamer Kern: **eine Zeile** |
+| 141 Members | 140, davon 44 Actions in zwei Domänen (UI, Canvas). Zustands-Flachgewicht, kein Fehlerverhalten |
+
+Ein Interface für die zwei Modi hätte zwei Implementierungen mit einer gemeinsamen Teilmenge
+von einer Zeile. Der Store bleibt. Das Nachmessen hat stattdessen drei echte Fehler gefunden,
+die alle im Datei-Modus liegen und eine Wurzel teilen: **der Datei-Modus hat keinen Fehlerkanal.**
+
+### Was geändert wurde
+- [x] `openFileSource(db)` in `useStore.ts` — setzt `activeDb`, `activeApi` und
+      `connectionSource` zusammen. Vier Connect-Pfade, die sich vorher einzeln erinnerten.
+      `openApiSession` räumt symmetrisch auf.
+- [x] `clearError` + Fehler-Banner im TopBar (`role="alert"`, `bg-neon-red/10`,
+      dismissbar). Der `alert()`-Aufruf beim Import ist dadurch ersetzt.
+- [x] `saveToDb` wirft nicht mehr. `TopBar:268` rief es direkt als `onClick` ohne `catch` —
+      ein Schreibfehler war ein Uncaught Error im Event-Handler.
+- [x] `rejectedForWrite(rules)` in `sync.ts` — dieselbe Liste, die `rejectionReason` dem
+      API-Batch gibt, jetzt auch für den Download. `downloadDb` verweigert bei Treffern und
+      nennt Regel **und** Grund. `saveToDb` bleibt offen: ein Editor darf unfertig stehen.
+- [x] `validateGraph`: **Gewicht ≤ 0** ist jetzt ein error. Der Summen-Check hat es
+      durchgelassen (0 + 1 = 1), `rejectionReason` lief im Datei-Modus nie.
+- [x] `openSqlBrowser()` prüft den Handle im Store. `disabled={isApi}` am Button war der
+      einzige Schutz, drei Ebenen über dem Panel, das `activeDb?.… ?? []` liest — eine leere
+      Tabelle, die wie eine leere Datenbank aussieht.
+
+### Drei Tests, die ohne den Fix fallen
+`src/store/connectionSource.test.ts` (9 Fälle) mockt `BifrostDb.open`/`createSampleDb` —
+die laden die sql.js-WASM über einen Vite-Asset-Import, für den es unter vitests
+`environment: 'node'` keinen Pfad gibt (`ENOENT: /node_modules/sql.js/dist/sql-wasm.wasm`).
+Gegengeprüft: mit aufgehobenem `openFileSource`-Body fallen **3 von 9**. Die anderen 6 prüfen
+die Rückrichtung (Gateway über Datei), die vorher schon stimmte.
+
+Ein Detail, das beim Bauen auffiel: `downloadDb` prüft `activeDb.listRules()`, **nicht**
+`getCanvasRules()`. Der Download exportiert `activeDb.exportBytes()` — die Bytes sind die der
+DB, eine ungespeicherte Canvas-Änderung steckt noch nicht drin. Der Canvas-Check wäre eine
+Aussage über eine Datei, die so nicht entsteht.
+
+### Validierung
+- `npm run typecheck` clean, `npm run build` erfolgreich.
+- Vitest: **217 Tests in 20 Dateien**, grün (vorher 201 in 19).
+- `gateway-smoke`: **31/31** — unangetastet, `bifrostApi.ts`/`sync.ts` haben nur eine additive
+  Funktion bekommen.
+
+### Abgelehnt
+- **Store in 5 Sub-Stores aufteilen.** Die ursprüngliche C-Idee. Kein Fehlerverhalten —
+  Rendite, nicht Korrektheit; verdient eine eigene Runde mit eigener Begründung.
+- **`rejectionReason` in `validateGraph` aufhängen.** `validateGraph` prüft den **Graphen**
+  und kennt `nodeIds`; `rejectionReason` prüft die **Regel**. Der Aufruf bräuchte
+  `workflowToRules` pro `recompute()` — O(Regeln × Knoten) bei jedem Edit — und die
+  Doppelung „keine Targets" müsste aufgelöst werden.
+- **`toWriteShape` ↔ `createNativeRule` schließen.** Echter Befund: `weight: t.weight` roh
+  vs. `Number(t.weight ?? 1)`, `description` fehlt vs. `''`, Boolean→SQL viermal. Richtung
+  ist „`ruleShape.ts` weiterziehen", nicht „drei Fehler".
+- **`TopBar:129` `getDb()` für `keyNameById`** — der config.json-Export verliert im
+  API-Modus still die Key-Pins. Braucht eine Entscheidung, keine Fehlerbehandlung.
+
+---
+
+## v0.2.9 Build 26101515 — Bifrost 2.3.0: Runde A, B, C1, C2 ✅
+
+**Kontext:** Gateway-Changelog v2.3.0 gegen den Code geprüft. Nichts bricht den
+Prefix-Mechanismus oder das Rule-Schema, aber vier Stellen werden schlechter — zwei davon still.
+Ursprung: Plan `bifrost-hat-eine-neues-glimmering-wombat.md`.
+
+### Runde A — Prioritäts-Kollision ist jetzt 409
+- [x] `mock-bifrost.mjs`: beide `priorityTaken`-Treffer 500 → **409**, Kommentar um
+      „vor 2.3.0: 500" ergänzt. `syncNow.test.ts` ebenso.
+- [x] `CLAUDE.md`, `gateway-smoke/SKILL.md` nachgezogen. `api-constraints.md` nannte
+      keinen Status.
+- **Produktivcode unangetastet** — verifiziert: `applyDiff` fängt jeden Fehler generisch,
+      `planPriorityPhases` umgeht die Kollision präventiv, nirgends in `src/` eine
+      409-Verzweigung. Ein zweiter Mock-Zustand für einen Status, den der Code nicht
+      unterscheidet, wäre Rauschen.
+
+### Runde B — Der Lexer las nicht, was der Compiler ausgab
+Heute schon aktiver Bug, nicht nur 2.3.0-Vorbereitung.
+- [x] `Lexer.readString` **escapet jetzt** (`\" \' \\ \n \t \r \b \f \/`) — genau die Menge,
+      die `JSON.stringify` erzeugt, weil `emitValue` darüber ausgibt. Vorher lieferte
+      `model == "gpt\"4"` den Wert `gpt\`.
+- [x] **Triple-Quotes** `"""…"""` / `'''…'''` als eigener Lesefall, darf Newlines enthalten.
+      Leerer String `""` bleibt ein Leerstring (Vorabprüfung auf drei Zeichen).
+- [x] **Unterminierter String wirft.** Die alte Schleife lief bis zum Quellenende und
+      lieferte einen verstümmelten Wert — ein `"` zu wenig war kein Fehler, sondern eine
+      falsche Antwort.
+- [x] `bifrostMapper.rulesToWorkflow` prüft `parseExpression(...).error`. Ohne den Check
+      rendert der Parser-Platzhalter (`newGroup()`, eine leere `model == ""`-Bedingung)
+      einen **editierbaren** Fake-Knoten; bearbeitet kompiliert `expressionForTrigger` den
+      Platzhalter und ersetzt die echte Bedingung. Jetzt: kein Baum, das rohe
+      `celExpression` überlebt, `expressionForTrigger` gibt `raw` zurück.
+- **Tests** (`cel.test.ts`, +7): Escape-Quote, Backslash-Reihenfolge, Round-Trip mit Quotes
+      und Backslash, Triple-Quote mit Newline, Leerstring, unterminiert (einfach und
+      dreifach). Dazu `bifrostMapper.test.ts`: unparsbares `cel_expression` baut keine
+      Condition-Nodes, `workflowToRules` gibt den Text unverändert zurück.
+      Der Mapper-Test wurde gegen einen parsbaren Ausdruck gegengeprüft — der Filter auf
+      `condition`/`logic` ist nicht leer, sonst wäre die Assertion wertlos.
+
+### Runde C1 — `/api/models` blendet deprecated Modelle aus
+- [x] `listModels` sendet `include_deprecated=true` mit. Ohne das Flag schrumpft der
+      Katalog ab 2.3.0 **stillschweigend**, und `providerWarnings` — der Hinweis, der gegen
+      den Katalog prüft — markiert eine Regel auf ein deprecated, aber konfiguriertes Modell
+      als „steht nicht im Katalog". Ein falscher Alarm, den der Nutzer nicht von einem echten
+      unterscheiden kann.
+- [x] `bifrostApi.test.ts`: zwei Erwartungs-URLs plus ein Fall, in dem der Mock ohne das Flag
+      eine leere Liste liefert und mit dem Flag das deprecated Modell.
+- [x] Mock bekommt eine deprecated-Reihe (`gpt-3.5-turbo`, provider `ocgoo`) und blendet sie
+      ohne das Flag aus. Der Smoke-Check zählt jetzt 7 statt 6 und prüft das Modell namentlich.
+
+### Runde C2 — Unbekannte Browser-Origin gibt jetzt 403
+- [x] `ApiTransport` bekommt `kind: 'direct' | 'bridge'` (zwei Fabriken, je eine Zeile).
+      `readError(res, kind)` hängt bei **403 im Direktmodus** einen Text an, der
+      `client.allowed_origins` nennt und sagt, dass die Bridge nicht betroffen ist. Der
+      Bridge-Modus bleibt unverändert — er kann die Ursache nicht sein.
+- [x] `fetchBridgeHealth` ruft `readError(res, 'bridge')` — kein `this` in einer
+      freien Funktion.
+- **Doku-Korrektur, die dazugehört:** `api-constraints.md` behauptete, `allowed_origins`
+      defaultet auf `["*"]` und der Direktmodus funktioniere „ohne jede Einstellung". Seit
+ 2.3.0 ist das eine **Falschaussage**: ein blankes `*` zählt nicht, und bei abgeschalteter
+      Dashboard-Auth wird eine unbekannte Origin mit 403 abgewiesen. Neu: Was zu tun ist,
+      wenn der 403 im Direktmodus kommt (erst `allowed_origins`, nicht den Token).
+
+### Runde D — nicht ausgeführt: Verifikation fehlt
+Der Plan stellt die Verifikation **vor** den ersten Edit: `GET /api/routing/rules` gegen eine
+echte 2.3.0-Instanz (liegt `ttft_timeout_ms` am Rule-Objekt oder an `targets[i]`?) und ein PUT
+mit gesetztem Feld, das zurückgelesen wieder dasteht. Ohne echtes Gateway nicht durchführbar —
+das ist laut Plan ein valides Ergebnis, kein Fehlschlag. Der vollständige Weg inklusive der
+harten Grenze (natives SQLite-Schema hat die Spalte nicht) steht in [`TODO.md`](./TODO.md).
+`CLAUDE.md` und `api-constraints.md` tragen den Vorbehalt jetzt mit.
+
+### Validierung
+- `npx tsc --noEmit` clean.
+- Vitest: **246 Tests**, grün (vorher 235).
+- `gateway-smoke`: **31/31** — der Prioritäts-Swap-Check sieht jetzt den 409er des Mocks.
+- Build-Nummer auf `26101515` (Europe/Berlin) in `src/lib/version.ts` **und** `package.json`.
+
+### Abgelehnt
+- **409/500 als zwei Mock-Zustände.** Der Produktivcode unterscheidet die Status nicht; ein
+  Zustandsschalter wäre eine Testgenauigkeit ohne Aussage.
+- **`decisions=true`, UI-Filter für deprecated.** YAGNI.
+- **Neues Feld in `CELCondition`, Änderung an `CEL_FIELDS`.** Der Lexer gehört ganz allein
+  `cel.ts`.
+- **Zweite 403-Verzweigung in `ConnectScreen`.** `isAuth` klassifiziert schon; die Erkenntnis
+  gehört in die Fehlermeldung, nicht in eine neue UI-Kluft.
+
+---
+
+## v0.2.9 Build 26110901 — Bifrost 2.4.0 + 2.5.0 geprüft, Runde D aufgelöst ✅
+
+**Kontext:** Changelogs v2.4.0 und v2.5.0 (2026-11-06) gegen Code und Doku geprüft. Kein neues
+CEL-Feld, kein neuer Operator, keine Änderung am Rule-Schema. v2.4.1 existiert nicht (Docs-Index
+und GitHub-Releases geprüft).
+
+### Die Kernauflösung: `ttft_timeout_ms` liegt an der Rule
+- Die offizielle Routing-Doku sagt ausdrücklich „rule-level field, not a target field". Die
+  2.3.0-Changelog-Lesart (Target) war falsch. `ApiRule.ttft_timeout_ms` war also von Anfang an
+  richtig getippt; die geplante Migration nach `ApiTarget` (TODO Runde D) entfällt.
+- Doku nachgezogen: `CLAUDE.md`-Gotcha, `TODO.md` (Runde-D-Item gestrichen, als Known limitation
+  festgehalten), `src/types/bifrost.ts`-Kommentar, `api-constraints.md` Constraint 5.
+- **Kein Verhaltens-Change:** Feld bleibt aus `writeFingerprint` ausgeschlossen, wird nie
+  geschrieben.
+
+### Das einzige echte Code-Problem: `config.json` ohne `id`
+- Seit 2.5.0 ist `id` pro Rule optional (Gateway matcht nach name+scope). `parseConfigJSON`
+  reichte die Regeln unverändert weiter — eine id-lose Regel landete als `id: undefined` in DB
+  und Canvas. Fix an der Import-Grenze (`src/lib/io.ts`): fehlende id → `createRuleUid()`.
+  Vorhandene ids bleiben unverändert. Zwei neue Tests in `io.test.ts` (id-los → distinct UUIDs,
+  id vorhanden → durchgelassen).
+
+### Kleinere Nachzügler
+- Simulation-Note `upstream 503` → `upstream error (4xx/5xx)` (`useStore.ts:1616`): 2.5.0 löst
+  Fallbacks auch bei 4xx aus.
+- `.env.example`: Hinweis auf `server.base_path` (2.5.0). Bridge und Direktmodus brauchen keinen
+  Code-Change — beide bauen Pfade aus der übergebenen Basis-URL.
+- 2.4.0: Complexity-Klassifikation wird übersprungen, wenn andere Bedingungen schon entscheiden —
+  Gateway-Laufzeitverhalten, keine Regel-Gestalt, kein Handlungsbedarf.
+
+### Verifikation
+- `npx tsc --noEmit`: keine Fehler.
+- `npx vitest run`: 248 Tests in 21 Dateien grün (+2 neue).
+- Build `26110901` in `src/lib/version.ts` und `package.json`.
+
+### Bewusst nicht geändert
+- Unknown `/api` → JSON-404 (2.5.0): macht den Prefix-Retry robuster, kein Handling nötig.
+- MCP-Admin-Statuscodes, `/mcp/<slug>`: Studio verwaltet keine MCP-Clients.
+- Keine 4xx-Validierung, kein neuer Simulationsmodus — die Simulation bleibt ein Mock.
+
+---
+
+## 2026-12-01 — Bifrost 2.5.1 / 2.6.0 / 2.7.0 geprüft (Doku-Runde, kein Build-Bump) ✅
+
+**Kontext:** Studio stand auf Bifrost 2.5.0, das Gateway-Release ist 2.7.0 (2026-11-27). Die
+Changelogs 2.5.1, 2.6.0 und 2.7.0 sowie die Routing-Rules-Doku und der Gateway-Code beider
+Versionen wurden gegen das Studio geprüft. Ergebnis: **keine Code-Anpassung nötig**, das
+Rule-Schema ist unverändert. Reine Doku-Runde, deshalb kein Build-Bump.
+
+### Verifikation am Code, nicht an der Prosa
+- `framework/configstore/tables/routingrules.go` bei Tag `transports/v2.5.0` vs `transports/v2.7.0`
+  (und gegen `main`): **byte-identisch**. Kein neues Feld, kein geändertes JSON-Tag.
+  `query` lebt weiter (`ParsedQuery json:"query,omitempty"`), `ttft_timeout_ms` ebenfalls.
+- `plugins/routing/rules/engine.go` 2.5.0 vs 2.7.0: der einzige inhaltliche Diff ist ein
+  Refactoring — `selectWeightedTarget` ruft jetzt ein generisches `pickWeighted[T]` auf (die
+  Model-Router brauchen dieselbe Gewichtung). Die Semantik ist unverändert: negative Gewichte
+  werden weiterhin verworfen, alle Gewichte 0 ergibt weiterhin Gleichverteilung, und weight,
+  targets, fallbacks, priority, scope, CEL und chain_rule sind nicht angefasst.
+- `transports/bifrost-http/handlers/routing.go`: 2.7.0 ergänzt nur
+  `registerModelRouterRoutes` und `registerComplexitySuggestionRoutes`. Die bestehenden Pfade
+  `/api/routing/rules[/{id}]` und `/api/governance/routing-rules[/{id}]` sind unverändert, der
+  Legacy-Fallback lebt also weiter.
+- `/api/models`: Default-`limit` ist in 2.7.0 weiterhin 5 (`providers270.go:996`) — das
+  vorhandene Paging-Handling bleibt korrekt. Row-Shapes von `/api/models` und `/api/providers`
+  unverändert.
+- Neue Provider in 2.6.0 (soniox, baseten, kimchi, machgen): irrelevant, das Studio liest die
+  Provider-Liste dynamisch aus `/api/providers`.
+
+### Einordnung der Release-Inhalte
+- **2.5.1** — nur Bugfixes (Streaming-Panic-Recovery, Gemini-Nulls, leere `messages` → 400).
+- **2.6.0** — Model Routers (neu, eigenes Schema, läuft *nach* den Routing Rules), Complexity
+  Router als deprecated markiert (Ablösung erst in v3.0.0, mit Migration), `/gateway` als
+  reserviertes Pfad-Prefix, deterministische Config-Hashes (Gateway-intern).
+- **2.7.0** — `service_tier`, MCP-Auth, Relay-Jobs, Gemini Interactions, OTel-Labels
+  (`routing_rule_id`, `complexity_tier`). Alles außerhalb des Studio-Scopes.
+
+### Doku nachgezogen
+- `CLAUDE.md`, CEL-Abschnitt: `complexity_tier` ist deprecated, bleibt aber gültig bis v3.0.0;
+  Routers sind ein separates Feature und werden hier nicht modelliert.
+- `CLAUDE.md`, Bridge-Gotchas: `gateway` ist seit 2.6.0 ein reserviertes erstes Pfad-Segment
+  (`server.base_path` wird sonst beim Startup abgelehnt).
+- `TODO.md`, Known limitations: Deprecation von `complexity_tier` inkl. v3.0.0-Prüfauftrag;
+  Model Routers als bewusstes Nicht-Ziel.
+- `.env.example`: Hinweis auf das reservierte `gateway`-Präfix.
+
+### Bewusst nicht geändert
+- **Kein `user`-Scope im Studio.** Das Gateway akzeptiert ihn (`validRoutingScopes` in 2.5.0 und
+  2.7.0), die Studio-Union `RuleScope` kennt ihn nicht. Kein Upgrade-Thema, sondern eine
+  Feature-Lücke — braucht Typ, `SCOPE_META`, Inspector-Dropdown und Validierung.
+- **Keine Model-Router-Typen.** Eigenes Gateway-Feature, kein `governance.routing_rules[]`.
+- **Kein Build-Bump, keine Code-Änderung** — deshalb steht hier keine Build-Nummer.
+
+### Verifikation
+- `npx tsc --noEmit`: keine Fehler (kein Code geändert).
+- `npx vitest run`: unverändert grün.
+
+---
+
+## 2026-12-09 — Bifrost 2.9.0 geprüft (Doku-Runde, kein Build-Bump) ✅
+
+**Kontext:** Gateway-Release 2.9.0 (2026-12-08). Changelog gegen den Studio-Code geprüft.
+Ergebnis: **keine Code-Anpassung nötig**, docs-only — deshalb kein Build-Bump.
+
+### Befunde am Code
+- **Routing-Regeln / CEL / `/api/routing/rules`:** Changelog nennt keine Änderung an Endpoint,
+  Regel-Shape, CEL-Variablen oder Operatoren. `cel.ts`, `ruleShape.ts`, `sync.ts`,
+  `bifrostApi.ts` bleiben unberührt.
+- **Team-/customer-scoped Regeln matchen seit 2.9.0 alle Memberships** eines Requests, nicht nur
+  die primäre. Gateway-Evaluierungs-Semantik; das Studio modelliert nur den Rule-Scope als
+  Schreib-Feld und liest keine Membership-Daten. `RuleScope` und `SCOPE_META` bleiben korrekt.
+- **Neue Features** (Safeguard Review, per-route `relay_configs`, Object-Storage-Tags/Peers/Routes,
+  `raw_request_response_mode`): alles außerhalb des Studio-Scopes, das nur
+  `governance.routing_rules[]` editiert.
+- **`/api/models`:** Bedrock-Cross-Region-Profile (`us.`/`eu.`/`apac.`/`global.`) sind nur mehr
+  Katalogeinträge; die „erstes Pfadsegment = Provider"-Regel in `mapGatewayModels` bleibt intakt.
+  Der Duplikat-Merge betrifft `/anthropic/v1/models`, nicht `/api/models`.
+- **Migrations/Breaking:** alles Gateway-intern (Go SDK, `ConfigStore`, Relay-/Log-Tabellen). Das
+  Datei-Modus-Schema (`routing_rules`-Tabelle) ist unverändert.
+- **Bridge:** keine neuen Routen, die Whitelist bleibt korrekt.
+
+### Doku nachgezogen
+- `TODO.md`, Known limitations: Simulation evaluiert CEL gegen *einen* `team_name`/`customer_id`;
+  das Gateway matcht scoped Regeln über *alle* Memberships — Abweichung dokumentiert.
+
+### Kein Build-Bump, keine Code-Änderung

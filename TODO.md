@@ -17,6 +17,21 @@
       platzieren, nicht skalieren.
 
 ### Priorität mittel
+- [ ] **`toWriteShape` und `createNativeRule` schließen** — dieselbe Regel wird an zwei Orten
+      unabhängig gedreht, mit abweichenden Antworten: `bifrostApi.ts` schreibt `weight: t.weight`
+      roh durch, `bifrostDb.ts` schreibt `Number(t.weight ?? 1)`; `description` fehlt im
+      Write-Shape, ist `''` in der DB-Zeile. Dazu die Boolean→SQL-Coercion viermal. Richtung ist
+      „`ruleShape.ts` konsequent weiterziehen", nicht „irgendwann aufräumen".
+- [ ] **`TopBar` exportiert config.json im API-Modus ohne Key-Namen** — `keyNameById()` kommt
+      über `getDb()`, und im API-Modus ist das `[]`. Die Key-Pins aus `fallbacks` fallen thereby
+      still aus dem Export. Braucht eine Entscheidung (was soll der Export ohne DB tun?), keine
+      Fehlerbehandlung.
+- [ ] **`query` mit deterministischen ids erzeugen** — `ruleShape.queryForWrite` mintet bei jedem
+      Aufruf neue ids (`grp_…`, `r_…`). Deshalb schließt `sync.ts:97` das Feld aus dem
+      Write-Fingerprint aus. Mit stabilen ids aus Feld/Op/Wert fiele der Ausschluss weg. **Nicht
+      blind umsetzen:** es ändert den Payload, den das Gateway-Dashboard bekommt, also einen
+      dokumentierten Vertrag. Erst gegen ein echtes Gateway prüfen, ob das Dashboard die
+      wiederverwendeten ids akzeptiert.
 - [ ] **Read-only SQL-Abfrager** im SQL Browser, hinter einer Statement-Allowlist. Power-User-Frage.
 - [ ] **Snapshots pro Projekt** — Snapshots existieren, sind aber global und nicht an ein
       Nutzerprojekt gebunden.
@@ -37,13 +52,38 @@
   auch keine Modelle und taucht deshalb in keiner der beiden Listen auf. Er fällt in
   `providerWarnings` weiter als unbekannt durch, obwohl das Gateway ihn kennt — der Hinweis ist
   also keine lokale Ersatzliste mehr, aber weiterhin kein Befund.
+- **`ttft_timeout_ms` ist rule-level und bleibt ausschließlich lesend** — die offizielle
+  Routing-Doku sagt „rule-level field, not a target field"; die ursprüngliche 2.3.0-Changelog-
+  Lesart (Target) war falsch. `ApiRule.ttft_timeout_ms` ist damit korrekt getippt, das Feld ist
+  seit 2.3.0 beschreibbar. Der Canvas hat bewusst kein Feld dafür: es bleibt aus
+  `writeFingerprint` (`sync.ts`) ausgeschlossen und wird nie geschrieben — sonst schriebe jeder
+  Sync. Eine Nachverifikation gegen eine echte Instanz (GET + PUT-Rücklesen) ist nicht mehr
+  blockierend, nur noch Bestätigung.
+- **Fallbacks lösen seit 2.5.0 auch bei 4xx des Primärtargets aus** — vorher galt die Kette
+  praktisch als Fehler-Fallback. Die Simulation zeigt das nicht (nur „upstream error (4xx/5xx)"
+  als Mock-Note); die Regel-Gestalt ändert sich nicht, es gibt nichts zu validieren.
+- **`complexity_tier` ist seit 2.6.0 deprecated, aber weiterhin gültig** — die Routing-Doku
+  verweist auf Routers als Ersatz in Bifrost v3.0.0, das bestehende Regeln migriert. Bis dahin
+  wertet das Gateway das Feld unverändert aus; Feld und Node-Pfad bleiben. Beim v3.0.0-Upgrade
+  erneut prüfen, dann zusammen mit der dortigen Migration anpassen.
+- **Model Routers werden nicht modelliert** — bewusst. Sie sind ein eigenes Gateway-Feature
+  (`/api/routing/model-routers`, eigenes Schema, eigene Tabelle) und laufen *nach* den Routing
+  Rules; das Studio bleibt ein Editor für `governance.routing_rules[]`.
 - **Simulation ist ein Mock** — CEL läuft gegen einen festen synthetischen Request-Kontext mit
   randomisierten Ergebnissen. Sie zeigt den Pfad, keine Live-Kapazität.
+- **Team-/customer-scoped Regeln matchen seit Bifrost 2.9.0 alle Memberships** eines Requests,
+  nicht nur die primäre. Die Simulation kennt je *einen* `team_name`/`customer_id`; für Requests,
+  die mehreren Teams angehören, kann sie daher anders entscheiden als das Gateway.
+- **Header-Lookup in der Simulation ist case-insensitiv** — `headers["X-Tier"]` findet `x-tier`.
+  HTTP verlangt das, aber ob echtes Bifrost es auch so macht, ist **nicht** gegen ein echtes Gateway
+  verifiziert. Bei Abweichung entscheidet die Simulation anders als das Gateway.
 - **Browser-Sreibmodell** — im File-Modus schreibt „Save" in die In-Memory-DB plus den
   IndexedDB-Cache, „Download" erzeugt die geänderte `.sqlite`. Zurück an einen beliebigen Pfad
   schreiben kann der Browser nicht.
 - **Eine Quelle im Speicher** — zurzeit eine Datenbank oder ein Gateway; ein Wechsel öffnet eine
-  neue Kopie.
+  neue Kopie. Der Modus ist seit Build 26101020 eine Entscheidung (`openFileSource`), aber der
+  Wechsel selbst ist weiterhin destruktiv: eine geöffnete Datei wird beim Gateway-Connect
+  geschlossen, und umgekehrt.
 - **Simulation ohne Live-Daten** — kein Link auf echte Bifrost-Metriken.
 
 ### API-Modus

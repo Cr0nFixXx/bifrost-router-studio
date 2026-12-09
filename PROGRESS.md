@@ -1883,3 +1883,33 @@ Rule-Schema ist unverändert. Reine Doku-Runde, deshalb kein Build-Bump.
 ### Verifikation
 - `npx tsc --noEmit`: keine Fehler (kein Code geändert).
 - `npx vitest run`: unverändert grün.
+
+---
+
+## 2026-12-09 — Bifrost 2.9.0 geprüft (Doku-Runde, kein Build-Bump) ✅
+
+**Kontext:** Gateway-Release 2.9.0 (2026-12-08). Changelog gegen den Studio-Code geprüft.
+Ergebnis: **keine Code-Anpassung nötig**, docs-only — deshalb kein Build-Bump.
+
+### Befunde am Code
+- **Routing-Regeln / CEL / `/api/routing/rules`:** Changelog nennt keine Änderung an Endpoint,
+  Regel-Shape, CEL-Variablen oder Operatoren. `cel.ts`, `ruleShape.ts`, `sync.ts`,
+  `bifrostApi.ts` bleiben unberührt.
+- **Team-/customer-scoped Regeln matchen seit 2.9.0 alle Memberships** eines Requests, nicht nur
+  die primäre. Gateway-Evaluierungs-Semantik; das Studio modelliert nur den Rule-Scope als
+  Schreib-Feld und liest keine Membership-Daten. `RuleScope` und `SCOPE_META` bleiben korrekt.
+- **Neue Features** (Safeguard Review, per-route `relay_configs`, Object-Storage-Tags/Peers/Routes,
+  `raw_request_response_mode`): alles außerhalb des Studio-Scopes, das nur
+  `governance.routing_rules[]` editiert.
+- **`/api/models`:** Bedrock-Cross-Region-Profile (`us.`/`eu.`/`apac.`/`global.`) sind nur mehr
+  Katalogeinträge; die „erstes Pfadsegment = Provider"-Regel in `mapGatewayModels` bleibt intakt.
+  Der Duplikat-Merge betrifft `/anthropic/v1/models`, nicht `/api/models`.
+- **Migrations/Breaking:** alles Gateway-intern (Go SDK, `ConfigStore`, Relay-/Log-Tabellen). Das
+  Datei-Modus-Schema (`routing_rules`-Tabelle) ist unverändert.
+- **Bridge:** keine neuen Routen, die Whitelist bleibt korrekt.
+
+### Doku nachgezogen
+- `TODO.md`, Known limitations: Simulation evaluiert CEL gegen *einen* `team_name`/`customer_id`;
+  das Gateway matcht scoped Regeln über *alle* Memberships — Abweichung dokumentiert.
+
+### Kein Build-Bump, keine Code-Änderung

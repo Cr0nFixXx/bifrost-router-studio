@@ -71,6 +71,9 @@
   Rules; das Studio bleibt ein Editor für `governance.routing_rules[]`.
 - **Simulation ist ein Mock** — CEL läuft gegen einen festen synthetischen Request-Kontext mit
   randomisierten Ergebnissen. Sie zeigt den Pfad, keine Live-Kapazität.
+- **Team-/customer-scoped Regeln matchen seit Bifrost 2.9.0 alle Memberships** eines Requests,
+  nicht nur die primäre. Die Simulation kennt je *einen* `team_name`/`customer_id`; für Requests,
+  die mehreren Teams angehören, kann sie daher anders entscheiden als das Gateway.
 - **Header-Lookup in der Simulation ist case-insensitiv** — `headers["X-Tier"]` findet `x-tier`.
   HTTP verlangt das, aber ob echtes Bifrost es auch so macht, ist **nicht** gegen ein echtes Gateway
   verifiziert. Bei Abweichung entscheidet die Simulation anders als das Gateway.
